@@ -448,6 +448,132 @@ it('renders open v3 cycle detail cleanly without 判错了 button', async () => 
   await screen.findByRole('heading', { name: 'BICO：涨 116%（进行中）' });
   expect(screen.queryByRole('button', { name: '判错了' })).toBeNull();
   expect(screen.getByText('周期进行中，完成后进入 AI 审核。')).toBeTruthy();
+  expect(screen.queryByRole('region', { name: '深度报告' })).toBeNull();
+  expect(mock.history.get.filter(r => r.url === '/library/v3/cycles/201/report')).toHaveLength(0);
+});
+
+it('renders structured collapsible 深度报告 from report JSON with array tags and supports markdown copy', async () => {
+  mock.onGet('/library/v3/cycles/101').reply(200, detail);
+  mock.onGet('/library/v3/cycles/101/bars').reply(200, bars1h);
+  mock.onGet('/library/v3/cycles/101/report').reply(200, {
+    status: 'passed',
+    markdown: '# BICO 深度复盘\n\n放量逼空拉升 +116% 后高位回吐 60%。',
+    report: {
+      one_liner: '放量逼空拉升 +116% 后资金费转正、高位回吐 60%。',
+      // Deliberately shuffled key order + real backend array/scalar/empty shapes
+      tags: {
+        crowd_pattern: 'whale_retail_diverge',
+        fall_driver: ['long_unwind'],
+        top_signal: [],
+        rise_driver: ['short_squeeze', 'active_chase_buy'],
+      },
+      tag_labels: {
+        short_squeeze: '空头挤压',
+        active_chase_buy: '主动追买',
+        long_unwind: '多头减仓',
+        whale_retail_diverge: '大户与全市场背离',
+      },
+      phases: [
+        {
+          id: 'P1',
+          label: '拉升阶段',
+          start_bj: '12-10 08:00',
+          end_bj: '12-13 08:00',
+          driver: '主动买盘 delta +$320K 叠加空爆占成交 8%，oi_coin 同步抬升。',
+          evidence: [{ label: 'delta', value: '+$320K' }, 'oi_coin +28%'],
+        },
+        {
+          id: 'P2',
+          label: '下跌阶段',
+          start_bj: '12-13 08:00',
+          end_bj: '12-19 08:00',
+          driver: '多头主动减仓回吐 60%。',
+          evidence: ['oi_coin -22%'],
+        },
+      ],
+      anomalies: [{ metric: 'short_liq_vol_pct', summary: '空头爆仓占比位于库内 92% 分位。' }],
+      hypotheses: ['盘口变薄放大拉升斜率（待验证假设）。'],
+      post_end_state: '截至 12-19 08:00，价格回到起涨区间附近，资金费回归 0.01%。',
+      data_gaps_note: '12-06 前清算存在约 11% 延迟，作为强下界参考。',
+    },
+    writer_model: 'gemini (advisor-a agy)',
+    updated_at: '2026-12-26T06:30:00Z',
+  });
+
+  mountDetail('101');
+  const reportRegion = await screen.findByRole('region', { name: '深度报告' });
+  expect(within(reportRegion).getByRole('heading', { name: '深度报告' })).toBeTruthy();
+  expect(within(reportRegion).getByText(/gemini \(advisor-a agy\)/)).toBeTruthy();
+
+  // Tags rendered in fixed semantic order; empty array top_signal omitted
+  const tagsBox = within(reportRegion).getByLabelText('周期标签');
+  const tagLabels = Array.from(tagsBox.querySelectorAll('.cycle-report-tag-k')).map(
+    el => el.textContent,
+  );
+  expect(tagLabels).toEqual(['拉升驱动', '下跌驱动', '持仓结构']);
+  expect(within(tagsBox).getByText('空头挤压、主动追买')).toBeTruthy();
+  expect(within(tagsBox).getByText('多头减仓')).toBeTruthy();
+  expect(within(tagsBox).getByText('大户与全市场背离')).toBeTruthy();
+  expect(within(tagsBox).queryByText('见顶特征')).toBeNull();
+
+  // Phase headings include phase id prefix
+  expect(within(reportRegion).getByText('P1 拉升阶段')).toBeTruthy();
+  expect(within(reportRegion).getByText('P2 下跌阶段')).toBeTruthy();
+  expect(within(reportRegion).getByText(/放量逼空拉升 \+116%/)).toBeTruthy();
+  expect(within(reportRegion).getByText(/oi_coin 同步抬升/)).toBeTruthy();
+  expect(within(reportRegion).getByText('delta: +$320K')).toBeTruthy();
+  expect(within(reportRegion).getByText(/空头爆仓占比位于库内 92% 分位/)).toBeTruthy();
+  expect(within(reportRegion).getByText(/截至 12-19 08:00/)).toBeTruthy();
+  expect(within(reportRegion).getByText(/12-06 前清算存在约 11% 延迟/)).toBeTruthy();
+
+  // Collapse a single structured section
+  const phasesToggle = within(reportRegion).getByRole('button', { name: /阶段拆解（2 段）/ });
+  expect(phasesToggle.getAttribute('aria-expanded')).toBe('true');
+  fireEvent.click(phasesToggle);
+  expect(phasesToggle.getAttribute('aria-expanded')).toBe('false');
+  expect(within(reportRegion).queryByText(/oi_coin 同步抬升/)).toBeNull();
+
+  // Collapse all then expand all
+  fireEvent.click(within(reportRegion).getByRole('button', { name: '全部收起' }));
+  expect(within(reportRegion).queryByText(/12-06 前清算存在约 11% 延迟/)).toBeNull();
+  fireEvent.click(within(reportRegion).getByRole('button', { name: '全部展开' }));
+  expect(within(reportRegion).getByText(/oi_coin 同步抬升/)).toBeTruthy();
+  expect(within(reportRegion).getByText(/12-06 前清算存在约 11% 延迟/)).toBeTruthy();
+
+  // Copy Markdown button present
+  const copyBtn = within(reportRegion).getByRole('button', { name: '复制 Markdown' });
+  fireEvent.click(copyBtn);
+  expect(within(reportRegion).getByRole('button', { name: '已复制 Markdown' })).toBeTruthy();
+});
+
+it('falls back to markdown sections when structured report JSON is absent', async () => {
+  mock.onGet('/library/v3/cycles/101').reply(200, detail);
+  mock.onGet('/library/v3/cycles/101/bars').reply(200, bars1h);
+  mock.onGet('/library/v3/cycles/101/report').reply(200, {
+    status: 'passed',
+    markdown: '## 复盘摘要\n仅含 Markdown 回退正文。',
+    report: null,
+    writer_model: 'gemini (advisor-b agy)',
+    updated_at: '2026-12-26T06:30:00Z',
+  });
+
+  mountDetail('101');
+  const reportRegion = await screen.findByRole('region', { name: '深度报告' });
+  expect(within(reportRegion).getByText('仅含 Markdown 回退正文。')).toBeTruthy();
+});
+
+it('renders nothing when /library/v3/cycles/{id}/report returns 404', async () => {
+  mock.onGet('/library/v3/cycles/101').reply(200, detail);
+  mock.onGet('/library/v3/cycles/101/bars').reply(200, bars1h);
+  mock.onGet('/library/v3/cycles/101/report').reply(404, { detail: 'Report not found' });
+
+  mountDetail('101');
+  await screen.findByRole('heading', { name: 'BICO：涨 116% → 跌 60%，9 天' });
+  await waitFor(() =>
+    expect(mock.history.get.filter(r => r.url === '/library/v3/cycles/101/report')).toHaveLength(1),
+  );
+  expect(screen.queryByRole('region', { name: '深度报告' })).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
 });
 
 const caseId = '6b56bc33-ca47-4d63-8123-1261d851dab5';

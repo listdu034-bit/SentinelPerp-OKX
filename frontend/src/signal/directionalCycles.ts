@@ -521,6 +521,118 @@ export interface V3FeedbackResponse {
   updated: boolean;
 }
 
+export interface V3ReportEvidence {
+  ref?: string;
+  value?: string;
+  label?: string;
+}
+
+export interface V3ReportPhase {
+  id: string;
+  label?: string;
+  title?: string;
+  start_bj?: string;
+  end_bj?: string;
+  driver?: string;
+  narrative?: string;
+  evidence?: (string | V3ReportEvidence)[];
+}
+
+export interface V3ReportAnomaly {
+  metric?: string;
+  summary?: string;
+  text?: string;
+}
+
+export interface V3StructuredReport {
+  one_liner?: string;
+  phases?: V3ReportPhase[];
+  anomalies?: (string | V3ReportAnomaly)[];
+  hypotheses?: string[];
+  post_end_state?: string;
+  data_gaps_note?: string;
+  tags?: Record<string, string | string[] | null | undefined>;
+  tag_labels?: Record<string, string>;
+}
+
+export interface V3CycleReportResponse {
+  status: 'passed';
+  markdown: string | null;
+  report?: V3StructuredReport | null;
+  writer_model: string | null;
+  updated_at: string | null;
+}
+
+export function hasStructuredReport(
+  report: V3StructuredReport | null | undefined,
+): report is V3StructuredReport {
+  if (!report || typeof report !== 'object') return false;
+  return Boolean(
+    report.one_liner?.trim() ||
+      (Array.isArray(report.phases) && report.phases.length > 0) ||
+      (Array.isArray(report.anomalies) && report.anomalies.length > 0) ||
+      (Array.isArray(report.hypotheses) && report.hypotheses.length > 0) ||
+      report.post_end_state?.trim() ||
+      report.data_gaps_note?.trim(),
+  );
+}
+
+export interface ParsedReportSection {
+  title: string;
+  body: string;
+}
+
+export interface ParsedReportMarkdown {
+  title: string | null;
+  lead: string;
+  sections: ParsedReportSection[];
+}
+
+export function parseReportMarkdown(markdown: string): ParsedReportMarkdown {
+  const normalized = markdown.replace(/\r\n/g, '\n').trim();
+  if (!normalized) {
+    return { title: null, lead: '', sections: [] };
+  }
+  const lines = normalized.split('\n');
+  let title: string | null = null;
+  let startIndex = 0;
+  if (lines[0].startsWith('# ')) {
+    title = lines[0].slice(2).trim() || null;
+    startIndex = 1;
+  }
+
+  const rest = lines.slice(startIndex);
+  const hasH2 = rest.some(line => /^##\s+/.test(line));
+  const headingPattern = hasH2 ? /^##\s+(.+)$/ : /^###\s+(.+)$/;
+
+  const leadLines: string[] = [];
+  const sections: ParsedReportSection[] = [];
+  let current: { title: string; lines: string[] } | null = null;
+
+  for (const line of rest) {
+    const match = headingPattern.exec(line);
+    if (match) {
+      if (current) {
+        sections.push({ title: current.title, body: current.lines.join('\n').trim() });
+      }
+      current = { title: match[1].trim(), lines: [] };
+    } else if (current) {
+      current.lines.push(line);
+    } else {
+      leadLines.push(line);
+    }
+  }
+  if (current) {
+    sections.push({ title: current.title, body: current.lines.join('\n').trim() });
+  }
+
+  const lead = leadLines.join('\n').trim();
+  if (sections.length === 0 && lead) {
+    return { title, lead: '', sections: [{ title: '复盘正文', body: lead }] };
+  }
+  return { title, lead, sections };
+}
+
 export function normalizeV3SymbolQuery(raw: string): string | undefined {
   const trimmed = raw.trim().toUpperCase().slice(0, 100);
   if (!trimmed) return undefined;
