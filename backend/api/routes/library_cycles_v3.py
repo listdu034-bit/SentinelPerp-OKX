@@ -140,9 +140,11 @@ ORDER BY p.top_at DESC, p.id DESC
 def _rise_bucket_sql(alias: str = "c") -> str:
     clauses = []
     for label, lo, hi in RISE_BUCKETS:
-        if hi is None:
+        if lo is None and hi is not None:
+            clauses.append(f"WHEN {alias}.rise_pct < {hi} THEN '{label}'")
+        elif hi is None and lo is not None:
             clauses.append(f"WHEN {alias}.rise_pct >= {lo} THEN '{label}'")
-        else:
+        elif lo is not None and hi is not None:
             clauses.append(
                 f"WHEN {alias}.rise_pct >= {lo} AND {alias}.rise_pct < {hi} "
                 f"THEN '{label}'"

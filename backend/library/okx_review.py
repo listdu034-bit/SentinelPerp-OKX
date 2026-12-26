@@ -34,13 +34,11 @@ from backend.library.cycle_detector import DAY
 from backend.library.cycle_profiles import profile_query, pump_window, segments
 
 try:
-    from backend.library.wicks import (
-        WICK_BODY_RATIO,
-        eff_high as _wick_eff_high,
-        eff_low as _wick_eff_low,
-        is_lower_wick as _wick_is_lower_wick,
-        is_upper_wick as _wick_is_upper_wick,
-    )
+    from backend.library.wicks import WICK_BODY_RATIO
+    from backend.library.wicks import eff_high as _wick_eff_high
+    from backend.library.wicks import eff_low as _wick_eff_low
+    from backend.library.wicks import is_lower_wick as _wick_is_lower_wick
+    from backend.library.wicks import is_upper_wick as _wick_is_upper_wick
 except ImportError:  # pragma: no cover - fallback before Branch A merges
     WICK_BODY_RATIO = 1.05
 
@@ -51,17 +49,13 @@ except ImportError:  # pragma: no cover - fallback before Branch A merges
             return False
         return math.isfinite(v) and v > 0
 
-    def _wick_is_lower_wick(
-        o: float | None, lo: float | None, c: float | None
-    ) -> bool:
+    def _wick_is_lower_wick(o: float | None, lo: float | None, c: float | None) -> bool:
         o_val = o if _wick_valid(o) else c
         if not (_wick_valid(o_val) and _wick_valid(lo) and _wick_valid(c)):
             return False
         return min(float(o_val), float(c)) > float(lo) * WICK_BODY_RATIO
 
-    def _wick_is_upper_wick(
-        o: float | None, hi: float | None, c: float | None
-    ) -> bool:
+    def _wick_is_upper_wick(o: float | None, hi: float | None, c: float | None) -> bool:
         o_val = o if _wick_valid(o) else c
         if not (_wick_valid(o_val) and _wick_valid(hi) and _wick_valid(c)):
             return False
@@ -204,11 +198,14 @@ SYSTEM_PROMPT = (
     "4. 起涨到顶至少涨 20%；顶到结束至少回吐涨幅的一半。达不到就不是完整周期。\n"
     '5. 插针（一小时内冲高或砸低又马上收回，转折点上标了"插针"）不是行情：'
     "起涨点和结束点都不能放在插针上，插针后马上收回的涨跌也不算涨幅或跌幅。"
-    "如果程序当前的起涨点、顶点或结束点标了（插针），必须返回 adjust 挪离插针，不能选 keep。"
+    "如果程序当前的起涨点、顶点或结束点标了（插针），"
+    "必须返回 adjust 挪离插针，不能选 keep。"
     "如果整段周期就是一次插针或者暴跌后的反弹，判 reject。\n"
-    "6. 起涨点最多比程序的起涨点往前或往后挪 48 小时；暴跌插针之后横盘了好几天才开始涨，"
+    "6. 起涨点最多比程序的起涨点往前或往后挪 48 小时；"
+    "暴跌插针之后横盘了好几天才开始涨，"
     "起涨点放在横盘结束、开始拉升的位置，不要放在暴跌的最低点。"
-    "结束点最多比程序的结束点往后挪 30 天（且最晚不超过顶点后 30 天）；结束点之后另起的一轮暴跌"
+    "结束点最多比程序的结束点往后挪 30 天（且最晚不超过顶点后 30 天）；"
+    "结束点之后另起的一轮暴跌"
     "（比如整个市场一起大跌）不属于这个周期。\n"
     "7. 如果这段只是一轮大跌途中的反弹（之前刚从更高的位置大跌下来，"
     "这段的顶远低于之前的高点，随后又继续下跌），不是独立周期，判 reject。\n"
@@ -1098,9 +1095,7 @@ def _prior_30d_context_note(
     ]
     if not prior_bars:
         return None
-    rise_bars = [
-        b for b in bars if start_at <= b[0] <= top_at and not _is_wick_bar(b)
-    ]
+    rise_bars = [b for b in bars if start_at <= b[0] <= top_at and not _is_wick_bar(b)]
     if not rise_bars:
         rise_bars = [b for b in bars if start_at <= b[0] <= top_at]
     if not rise_bars:
@@ -1262,10 +1257,13 @@ def build_review_prompt(
 
     cur = (
         f"程序当前划分：\n"
-        f"- 起涨：{_fmt_t(start_at)} {_fmt_p(start_p)}{s_wick} → 最近转折点 {_plabel(s_idx)}\n"
-        f"- 顶点：{_fmt_t(top_at)} {_fmt_p(top_p)}{t_wick} → 最近转折点 {_plabel(t_idx)}"
+        f"- 起涨：{_fmt_t(start_at)} {_fmt_p(start_p)}{s_wick} → "
+        f"最近转折点 {_plabel(s_idx)}\n"
+        f"- 顶点：{_fmt_t(top_at)} {_fmt_p(top_p)}{t_wick} → "
+        f"最近转折点 {_plabel(t_idx)}"
         f"（涨 {rise_pct:.1f}%，用时 {hours_up:.0f} 小时）\n"
-        f"- 结束：{_fmt_t(end_at)} {_fmt_p(low_p)}{e_wick} → 最近转折点 {_plabel(e_idx)}"
+        f"- 结束：{_fmt_t(end_at)} {_fmt_p(low_p)}{e_wick} → "
+        f"最近转折点 {_plabel(e_idx)}"
         f"（跌 {fall_pct:.1f}%，用时 {hours_down:.0f} 小时，"
         f"结束原因 {cycle.get('end_reason') or '-'}）"
     )
@@ -1297,7 +1295,8 @@ def build_review_prompt(
         fb_lines = [
             "【用户人工复核提醒（强约束）】",
             "用户已明确将本周期标记为「判错了」。请重点核查起涨点、顶点、结束点及"
-            "周期有效性；除非有非常充分的理由，否则不要简单维持原判（本次不允许返回 keep，"
+            "周期有效性；除非有非常充分的理由，否则不要简单维持原判"
+            "（本次不允许返回 keep，"
             "只能返回 adjust、reject 或 merge_next；且本次允许把起涨点往前或往后最多挪 "
             "7 天以修正起涨点划错）。",
         ]
@@ -2529,14 +2528,7 @@ async def export_review_tasks(
                 retry_ctx: Mapping[str, Any] | None = None
                 stage = str(claim["stage"])
                 if stage == "invalid_retry":
-                    raw_state = dict(claim).get("state")
-                    claim_state = (
-                        json.loads(raw_state)
-                        if isinstance(raw_state, str)
-                        else (
-                            dict(raw_state) if isinstance(raw_state, Mapping) else {}
-                        )
-                    )
+                    claim_state = _parse_json(dict(claim).get("state"))
                     prev_calls = claim_state.get("calls")
                     if (
                         isinstance(prev_calls, list)
@@ -2774,9 +2766,10 @@ async def apply_exported_responses(
                 res, {"calls": calls, "retried_invalid": True}
             )
             if has_open_user_fb:
+                err_tag = res.validation_error or "invalid"
                 final_res, meta = _user_flag_reject(
                     meta,
-                    f"用户标记判错，两次复核未通过校验（{res.validation_error or 'invalid'}），拒绝该周期。",
+                    f"用户标记判错，两次复核未通过校验（{err_tag}），拒绝该周期。",
                 )
             else:
                 final_res, meta = _fallback_invalid_to_keep(
