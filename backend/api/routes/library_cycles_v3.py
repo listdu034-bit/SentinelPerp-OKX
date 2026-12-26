@@ -818,7 +818,12 @@ async def read_v3_cycle_report(db: Any, cycle_id: int) -> dict[str, Any] | None:
         return None
     report_obj = _decode_json(row["report"])
     if isinstance(report_obj, dict):
-        report_obj = {**report_obj, "tag_labels": dict(TAG_LABELS_ZH)}
+        existing_labels = report_obj.get("tag_labels")
+        merged_labels = (
+            dict(existing_labels) if isinstance(existing_labels, dict) else {}
+        )
+        merged_labels.update(TAG_LABELS_ZH)
+        report_obj = {**report_obj, "tag_labels": merged_labels}
     return {
         "status": "passed",
         "markdown": str(row["markdown"] or ""),

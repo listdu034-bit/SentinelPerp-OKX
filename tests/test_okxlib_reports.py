@@ -506,6 +506,66 @@ def test_lint_warnings_cliches_small_cohort_and_cli():
     assert asyncio.run(rep_mod._run_cli(bad_flag)) == 2
 
 
+def test_api_report_payload_includes_chinese_tag_labels_for_every_present_tag():
+    """GET /library/v3/cycles/{id}/report populates tag_labels from TAG_LABELS_ZH."""
+    all_tags = (
+        rep_mod.RISE_DRIVER_TAGS
+        | rep_mod.TOP_SIGNAL_TAGS
+        | rep_mod.FALL_DRIVER_TAGS
+        | rep_mod.CROWD_PATTERN_TAGS
+    )
+    assert all_tags <= set(rep_mod.TAG_LABELS_ZH)
+
+    t0 = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
+    t_top = t0 + 5 * HOUR
+    t_end = t0 + 17 * HOUR
+    stored_report = {
+        "one_liner": "价格翻倍后回落。",
+        "phases": [],
+        "anomalies": [],
+        "tags": {
+            "rise_driver": ["active_chase_buy", "short_squeeze"],
+            "top_signal": ["abrupt_dump"],
+            "fall_driver": ["voluntary_unwind"],
+            "crowd_pattern": "broad_consensus_long",
+        },
+        "hypotheses": [],
+        "post_end_state": "截至 12-16 01:59 收于 1.1。",
+        "data_gaps_note": "无现货数据。",
+    }
+
+    class _FakeDB:
+        async def fetchrow(self, _sql: str, _cid: int) -> dict[str, Any]:
+            return {
+                "status": "passed",
+                "markdown": "# BICO\n",
+                "report": json.dumps(stored_report, ensure_ascii=False),
+                "writer_model": "gemini (advisor agy)",
+                "updated_at": t_end,
+                "last_cycle_start_at": t0,
+                "last_cycle_extreme_at": t_top,
+                "last_cycle_end_at": t_end,
+                "start_at": t0,
+                "extreme_at": t_top,
+                "end_at": t_end,
+            }
+
+    payload = asyncio.run(v3_routes.read_v3_cycle_report(_FakeDB(), 101))
+    assert payload is not None
+    assert payload["status"] == "passed"
+    labels = payload["report"]["tag_labels"]
+    tags = payload["report"]["tags"]
+    present_tags = [
+        *tags["rise_driver"],
+        *tags["top_signal"],
+        *tags["fall_driver"],
+        tags["crowd_pattern"],
+    ]
+    for tag in present_tags:
+        assert labels[tag] == rep_mod.TAG_LABELS_ZH[tag]
+        assert labels[tag] != tag
+
+
 # ---------------------------------------------------------------------------
 # Real-DB integration tests (requires TEST_M2_DATABASE_URL)
 # ---------------------------------------------------------------------------
@@ -935,10 +995,18 @@ async def test_okxlib_reports_end_to_end_amended_contract_and_invalidations(
     app_res = await rep_mod.approve_reports(conn, [cid1, cid2], now=now_dt)
     assert app_res == {"approved": [cid1], "skipped": [cid2]}
 
-    # API 200 with report.tag_labels included when passed
+    # API 200 with report.tag_labels covering every present tag when passed
     api_payload = await v3_routes.v3_cycle_report(cid1, conn)
     assert api_payload["status"] == "passed"
-    assert api_payload["report"]["tag_labels"]["perp_flow_unexplained"]
+    api_tags = api_payload["report"]["tags"]
+    api_labels = api_payload["report"]["tag_labels"]
+    for tag in (
+        *api_tags["rise_driver"],
+        *api_tags["top_signal"],
+        *api_tags["fall_driver"],
+        api_tags["crowd_pattern"],
+    ):
+        assert api_labels[tag] == rep_mod.TAG_LABELS_ZH[tag]
     assert "post_end_state" in api_payload["report"]
 
     # Mutation path 1: review adjust resets passed report -> pending & API 404
