@@ -121,12 +121,12 @@ def test_public_cycle_fields_and_default_detect_unchanged():
 
 def test_tokyo_rules_no_base_trigger_rt_tail_48h_and_brief_crash_split():
     """okx_v3 disables 30d base trigger, uses 48h rt_tail, merges <=6h, splits >6h."""
-    # 1) Slow grind +35% over 30d without any +20% 24h jump:
-    #    default detect (use_base_trigger=True) triggers; okx_v3 does NOT.
-    slow_bars = [_bar(h, 1.00) for h in range(500)]
-    for k in range(1, 35):
-        px = 1.00 + k * 0.011
-        slow_bars.append(_bar(500 + k, px, open_=px, high=px, low=px))
+    # 1) Slow grind +38% over ~95h after 610h base (max 24h gain +9.6% < 20%):
+    #    default detect (use_base_trigger=True) triggers via base30; okx_v3 does NOT.
+    slow_bars = [_bar(h, 1.00) for h in range(610)]
+    for k in range(1, 95):
+        px = 1.00 + k * 0.004
+        slow_bars.append(_bar(610 + k, px, open_=px, high=px, low=px))
     assert len(list(detect("SLOW-USDT-SWAP", slow_bars))) >= 1
     assert list(okx_v3.detect_okx_v3("SLOW-USDT-SWAP", slow_bars)) == []
 
@@ -585,8 +585,12 @@ async def test_okxlib_backfill_supersede_hourly_and_public_isolation(okxlib_db):
     pub_with_canary = await conn.fetchval("SELECT count(*) FROM public.library_cycles")
     assert pub_with_canary == pub_before + 1
 
-    # Write hourly history (with 12-04 crash wick + NULL open edge bar + 7d prior bars)
-    prior_168 = [_bar(h, 0.25 if h == -50 else 0.11) for h in range(-168, 0)]
+    # Write hourly history (prior 7d downtrend from 0.25 -> 0.11 so no prior cycle,
+    # followed by 12-04 crash wick + NULL open edge bar + rally above 0.25)
+    prior_168 = [
+        _bar(h, 0.25 if h <= -50 else round(0.25 - (h + 50) * (0.14 / 50), 6))
+        for h in range(-168, 0)
+    ]
     wick_bars = [
         *prior_168,
         *(_bar(h, 0.106, open_=0.106, high=0.108, low=0.105) for h in range(23)),
