@@ -475,10 +475,7 @@ async def _write_public_hourly(conn, symbol: str, bars: list[dict]):
         "0, 0, 60, 60, 0, 60, 0, 0, 0) "
         "ON CONFLICT (symbol, hour) DO UPDATE SET open=EXCLUDED.open, "
         "high=EXCLUDED.high, low=EXCLUDED.low, close=EXCLUDED.close",
-        [
-            (symbol, b["hour"], b["open"], b["high"], b["low"], b["close"])
-            for b in bars
-        ],
+        [(symbol, b["hour"], b["open"], b["high"], b["low"], b["close"]) for b in bars],
     )
 
 
