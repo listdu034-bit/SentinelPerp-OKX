@@ -281,7 +281,11 @@ def _valid_report_for_pack(pack: dict[str, Any]) -> dict[str, Any]:
     crowd = (
         "data_insufficient"
         if (not gaps.get("has_account_ls") and not gaps.get("has_top_position_ls"))
-        else "broad_consensus_long"
+        else (
+            "whale_retail_diverge"
+            if s2t.get("crowd_diverge")
+            else "no_clear_crowd_signal"
+        )
     )
     return {
         "one_liner": (
@@ -461,14 +465,20 @@ def test_lint_amended_schema_banned_phrases_and_tag_gates():
         bad["phases"][1]["driver"] += f" 出现{banned}。"
         assert rep_mod.lint_report(pack, bad), f"expected {banned} to fail lint"
 
-    # Spot claim banned in driver, allowed in hypotheses
+    # Spot claim banned in driver; in hypotheses requires perp_flow_unexplained
     bad_spot = json.loads(json.dumps(good))
     bad_spot["phases"][1]["driver"] += " 明显是现货主导。"
     assert any(
         f["category"] == "spot_overclaim" for f in rep_mod.lint_report(pack, bad_spot)
     )
-    ok_hyp = json.loads(json.dumps(good))
-    ok_hyp["hypotheses"] = ["推测可能存在现货推动，合约数据无法证实。"]
+    bad_hyp = json.loads(json.dumps(good))
+    bad_hyp["hypotheses"] = ["推测可能存在现货推动，合约数据无法证实。"]
+    assert any(
+        f["category"] == "hypothesis_overclaim"
+        for f in rep_mod.lint_report(pack, bad_hyp)
+    )
+    ok_hyp = json.loads(json.dumps(bad_hyp))
+    ok_hyp["tags"]["rise_driver"] = ["perp_flow_unexplained"]
     assert rep_mod.lint_report(pack, ok_hyp) == []
 
     # Tag gate: long_crowding_exhaustion blocked at 0.01% OKX neutral
@@ -757,6 +767,161 @@ def test_review_fixes_p1_2_p1_3_p1_6_and_nits_2_3_4_6():
     assert events.count("cohort") == 1
     assert events.index("cohort") < events.index("lock")
     assert events.count("fh_fallback") == 3
+
+
+def test_trial_audit_hard_gates_crowd_hypotheses_and_length():
+    """Verify v3 hard lint gates: crowd direction, hypotheses, and length."""
+    assert rep_mod.REPORT_PROMPT_VERSION == "okx-cycle-report-v3"
+    assert "no_clear_crowd_signal" in rep_mod.CROWD_PATTERN_TAGS
+    assert rep_mod.TAG_LABELS_ZH["no_clear_crowd_signal"] == "人群无明显信号"
+    schema = rep_mod.REPORT_WRITER_JSON_SCHEMA["properties"]
+    crowd_enum = schema["tags"]["properties"]["crowd_pattern"]["enum"]
+    assert "no_clear_crowd_signal" in crowd_enum
+    assert schema["hypotheses"]["maxItems"] == 1
+    assert "no_clear_crowd_signal" in rep_mod.WRITER_SYSTEM_PROMPT
+    assert "perp_flow_unexplained" in rep_mod.WRITER_SYSTEM_PROMPT
+    assert "≤ 2 句" in rep_mod.WRITER_SYSTEM_PROMPT
+    assert "≤ 1 句" in rep_mod.WRITER_SYSTEM_PROMPT
+
+    t0 = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
+
+    # 1) Divergent case (account_ls -33.3%, tpos +13.0%) -> crowd_diverge=True
+    rows_div, cycle_div = _build_rich_rows_and_cycle(t0)
+    pack_div = pack_mod.build_okx_report_pack_from_rows(
+        cycle_div, rows_div, has_1m=True, now=t0 + 24 * HOUR
+    )
+    s2t_div = pack_div["aggregates"]["start_to_top"]
+    assert s2t_div["account_ls_chg_pct"] == -33.3
+    assert s2t_div["tpos_chg_pct"] == 13.0
+    assert s2t_div["crowd_diverge"] is True
+    assert "crowd_diverge=True" in pack_mod.format_pack_for_prompt(pack_div)
+
+    rep_div = _valid_report_for_pack(pack_div)
+    rep_div["tags"]["crowd_pattern"] = "whale_retail_diverge"
+    assert rep_mod.lint_report(pack_div, rep_div) == []
+    rep_div["tags"]["crowd_pattern"] = "retail_contrarian"
+    assert rep_mod.lint_report(pack_div, rep_div) == []
+    rep_div["tags"]["crowd_pattern"] = "broad_consensus_long"
+    assert any(
+        f["category"] == "tags_mismatch" for f in rep_mod.lint_report(pack_div, rep_div)
+    )
+    rep_div["tags"]["crowd_pattern"] = "retail_fomo_chase"
+    assert any(
+        f["category"] == "tags_mismatch" for f in rep_mod.lint_report(pack_div, rep_div)
+    )
+
+    # 2) Level-gap-only case (account_ls 1.80->1.75, tpos 0.90->0.94): <10% move
+    rows_flat, cycle_flat = _build_rich_rows_and_cycle(t0)
+    for r in rows_flat:
+        h_off = int((r["hour"] - t0).total_seconds() // 3600)
+        if h_off < 0:
+            r["account_ls"] = 1.80
+            r["top_position_ls"] = 0.90
+        elif h_off <= 5:
+            r["account_ls"] = 1.80 - h_off * 0.01
+            r["top_position_ls"] = 0.90 + h_off * 0.008
+    pack_flat = pack_mod.build_okx_report_pack_from_rows(
+        cycle_flat, rows_flat, has_1m=True, now=t0 + 24 * HOUR
+    )
+    assert pack_flat["aggregates"]["start_to_top"]["crowd_diverge"] is False
+    for bad_crowd in (
+        "whale_retail_diverge",
+        "retail_contrarian",
+        "retail_fomo_chase",
+        "broad_consensus_long",
+    ):
+        r_bad = _valid_report_for_pack(pack_flat)
+        r_bad["tags"]["crowd_pattern"] = bad_crowd
+        assert any(
+            f["category"] == "tags_mismatch"
+            for f in rep_mod.lint_report(pack_flat, r_bad)
+        ), f"expected {bad_crowd} to fail on flat crowd"
+    r_ok_flat = _valid_report_for_pack(pack_flat)
+    r_ok_flat["tags"]["crowd_pattern"] = "no_clear_crowd_signal"
+    assert rep_mod.lint_report(pack_flat, r_ok_flat) == []
+
+    # 3) Same-direction up (+20% both) -> broad_consensus_long & fomo allowed
+    rows_up, cycle_up = _build_rich_rows_and_cycle(t0)
+    for r in rows_up:
+        h_off = int((r["hour"] - t0).total_seconds() // 3600)
+        if h_off < 0:
+            r["account_ls"] = 1.00
+            r["top_position_ls"] = 1.00
+        elif h_off <= 5:
+            r["account_ls"] = 1.00 + h_off * 0.04
+            r["top_position_ls"] = 1.00 + h_off * 0.04
+    pack_up = pack_mod.build_okx_report_pack_from_rows(
+        cycle_up, rows_up, has_1m=True, now=t0 + 24 * HOUR
+    )
+    assert pack_up["aggregates"]["start_to_top"]["crowd_diverge"] is False
+    for good_c in (
+        "broad_consensus_long",
+        "retail_fomo_chase",
+        "no_clear_crowd_signal",
+    ):
+        r_up = _valid_report_for_pack(pack_up)
+        r_up["tags"]["crowd_pattern"] = good_c
+        assert rep_mod.lint_report(pack_up, r_up) == []
+    for bad_c in ("whale_retail_diverge", "retail_contrarian"):
+        r_up = _valid_report_for_pack(pack_up)
+        r_up["tags"]["crowd_pattern"] = bad_c
+        assert any(
+            f["category"] == "tags_mismatch" for f in rep_mod.lint_report(pack_up, r_up)
+        )
+
+    # 4) Hypotheses hard gates: max 1, external/spot requires perp_flow_unexplained
+    rep_h = _valid_report_for_pack(pack_div)
+    rep_h["hypotheses"] = ["或受资金费率结算换仓影响。", "或与做市商调仓有关。"]
+    assert any(
+        f["category"] == "hypothesis_overclaim"
+        for f in rep_mod.lint_report(pack_div, rep_h)
+    )
+    rep_h["hypotheses"] = ["或受资金费率结算前仓位调整影响。"]
+    assert rep_mod.lint_report(pack_div, rep_h) == []
+
+    for kw in ("现货", "外部", "跨所", "其他交易所"):
+        rep_ext = _valid_report_for_pack(pack_div)
+        rep_ext["hypotheses"] = [f"上涨或受{kw}买盘影响。"]
+        assert any(
+            f["category"] == "hypothesis_overclaim"
+            for f in rep_mod.lint_report(pack_div, rep_ext)
+        ), f"expected {kw} without perp_flow_unexplained to fail"
+        rep_ext["tags"]["rise_driver"] = ["perp_flow_unexplained"]
+        assert rep_mod.lint_report(pack_div, rep_ext) == []
+
+    # Fall-side external hypothesis requires perp_flow_unexplained in fall_driver
+    rep_fall = _valid_report_for_pack(pack_div)
+    rep_fall["hypotheses"] = ["下跌或受跨所抛压传导影响。"]
+    rep_fall["tags"]["rise_driver"] = ["perp_flow_unexplained"]
+    assert any(
+        f["category"] == "hypothesis_overclaim"
+        for f in rep_mod.lint_report(pack_div, rep_fall)
+    )
+    rep_fall["tags"]["fall_driver"] = ["perp_flow_unexplained"]
+    assert rep_mod.lint_report(pack_div, rep_fall) == []
+
+    # 5) Hard length limits: one_liner > 120, driver > 160 -> hard error
+    rep_len = _valid_report_for_pack(pack_div)
+    base_ol = rep_len["one_liner"]
+    rep_len["one_liner"] = base_ol + "测" * (120 - len(base_ol))
+    assert len(rep_len["one_liner"]) == 120
+    assert rep_mod.lint_report(pack_div, rep_len) == []
+    rep_len["one_liner"] += "长"
+    assert any(
+        f["category"] == "too_long" and f["location"] == "one_liner"
+        for f in rep_mod.lint_report(pack_div, rep_len)
+    )
+
+    rep_dlen = _valid_report_for_pack(pack_div)
+    base_drv = rep_dlen["phases"][1]["driver"]
+    rep_dlen["phases"][1]["driver"] = base_drv + "测" * (160 - len(base_drv))
+    assert len(rep_dlen["phases"][1]["driver"]) == 160
+    assert rep_mod.lint_report(pack_div, rep_dlen) == []
+    rep_dlen["phases"][1]["driver"] += "长"
+    assert any(
+        f["category"] == "too_long" and f["location"] == "P2.driver"
+        for f in rep_mod.lint_report(pack_div, rep_dlen)
+    )
 
 
 # ---------------------------------------------------------------------------

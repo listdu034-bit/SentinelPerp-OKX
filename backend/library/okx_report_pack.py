@@ -60,7 +60,8 @@ OI_FLIP_MIN_PCT = 0.05
 BIG_HOUR_MOVE_PCT = 0.15
 MAJOR_OI_SWING_PCT = 10.0
 MAX_PHASES = 8
-PACK_VERSION = 2
+CROWD_CHG_THRESHOLD_PCT = 10.0
+PACK_VERSION = 3
 
 PACK_FACTS: tuple[str, ...] = (
     "OKX 资金费率历史结算周期未记录（默认 8h，热门币可缩短至 4h/2h/1h），"
@@ -1592,6 +1593,46 @@ def build_okx_report_pack_from_rows(
     s2t_delta_usd = (
         sum(float(r["delta_usd"]) for r in s2t_delta_rows) if s2t_delta_rows else None
     )
+    top_accs = [float(r["account_ls"]) for r in top_rows if r["account_ls"] is not None]
+    top_tpos = [
+        float(r["top_position_ls"])
+        for r in top_rows
+        if r["top_position_ls"] is not None
+    ]
+    acc_s2t_start = (
+        acc_pre if acc_pre is not None else (top_accs[0] if top_accs else None)
+    )
+    acc_s2t_top = top_accs[-1] if top_accs else None
+    account_ls_chg_pct = _round_opt(
+        (acc_s2t_top / acc_s2t_start - 1.0) * 100.0
+        if acc_s2t_start is not None and acc_s2t_top is not None and acc_s2t_start > 0
+        else None,
+        1,
+    )
+    tpos_s2t_start = (
+        tpos_pre if tpos_pre is not None else (top_tpos[0] if top_tpos else None)
+    )
+    tpos_s2t_top = top_tpos[-1] if top_tpos else None
+    tpos_chg_pct = _round_opt(
+        (tpos_s2t_top / tpos_s2t_start - 1.0) * 100.0
+        if tpos_s2t_start and tpos_s2t_start > 0 and tpos_s2t_top is not None
+        else None,
+        1,
+    )
+    crowd_diverge = bool(
+        account_ls_chg_pct is not None
+        and tpos_chg_pct is not None
+        and (
+            (
+                account_ls_chg_pct >= CROWD_CHG_THRESHOLD_PCT
+                and tpos_chg_pct <= -CROWD_CHG_THRESHOLD_PCT
+            )
+            or (
+                account_ls_chg_pct <= -CROWD_CHG_THRESHOLD_PCT
+                and tpos_chg_pct >= CROWD_CHG_THRESHOLD_PCT
+            )
+        )
+    )
     start_to_top: dict[str, Any] = {
         "start_bj": fmt_bj(start_at),
         "top_bj": fmt_bj(top_at),
@@ -1611,6 +1652,13 @@ def build_okx_report_pack_from_rows(
         "oi_coin_peak_ratio": _round_opt(
             peak_oic_cycle / oi_pre if oi_pre and peak_oic_cycle else None, 2
         ),
+        "account_ls_start": _round_opt(acc_s2t_start, 3),
+        "account_ls_top": _round_opt(acc_s2t_top, 3),
+        "account_ls_chg_pct": account_ls_chg_pct,
+        "tpos_start": _round_opt(tpos_s2t_start, 3),
+        "tpos_top": _round_opt(tpos_s2t_top, 3),
+        "tpos_chg_pct": tpos_chg_pct,
+        "crowd_diverge": crowd_diverge,
         "has_trade": bool(top_trade_rows),
         "vol_sum_m": round(s2t_vol_usd / 1e6, 2) if s2t_vol_usd is not None else None,
         "delta_sum_m": (
@@ -2222,7 +2270,10 @@ def format_pack_for_prompt(pack: Mapping[str, Any]) -> str:
         f"{_fmt_num(s2t['oi_coin_top'], unit)} "
         f"({_fmt_num(s2t['oi_coin_chg_pct'], '%')}，"
         f"峰值倍数 {_fmt_num(s2t['oi_coin_peak_ratio'], 'x')})；"
-        f"{s2t_trade}{s2t_liq_note}"
+        f"{s2t_trade}{s2t_liq_note}；"
+        f"人群变化：全部账户 {_fmt_signed(s2t.get('account_ls_chg_pct'), '%')}，"
+        f"大户持仓 {_fmt_signed(s2t.get('tpos_chg_pct'), '%')}，"
+        f"crowd_diverge={bool(s2t.get('crowd_diverge'))}"
     )
 
     if t2e.get("short_liq_k") is not None:
