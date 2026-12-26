@@ -543,10 +543,7 @@ class ReportAdvisorDriver:
                 submitted = True
                 break
             err = (sub.stderr or "").strip()[:200]
-            _log(
-                f"herdr alt+m attempt={attempt} failed "
-                f"pane={self.args.pane}: {err}"
-            )
+            _log(f"herdr alt+m attempt={attempt} failed pane={self.args.pane}: {err}")
             if attempt < 2 and self.args.submit_delay > 0:
                 time.sleep(min(2.0, self.args.submit_delay))
         if not submitted:

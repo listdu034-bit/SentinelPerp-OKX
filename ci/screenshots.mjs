@@ -17,6 +17,7 @@ import {
   directionalV3Cycles,
   directionalV3Detail,
   directionalV3OpenCycles,
+  directionalV3Report,
   directionalV3Stats,
 } from '../frontend/e2e/fixtures/directional-cycles.mjs';
 
@@ -401,6 +402,10 @@ try {
         if (path === '/api/library/v3/cycles/1/bars') {
           const tf = url.searchParams.get('tf') || '1h';
           return reply({ ...directionalV3Bars, tf });
+        }
+        if (path === '/api/library/v3/cycles/1/report') return reply(directionalV3Report);
+        if (/^\/api\/library\/v3\/cycles\/\d+\/report$/.test(path)) {
+          return route.fulfill({ status: 404, json: { detail: 'Report not found' } });
         }
         if (path === '/api/library/v3/cycles/1/feedback' && request.method() === 'POST') {
           return reply({ id: 1, cycle_id: 1, user_flagged: true, note: null, updated: false });
@@ -1491,6 +1496,7 @@ try {
             await page.locator('.cycle-document-title').getByText('轧空型', { exact: true }).waitFor();
             await page.locator('.cycle-document-title').getByText('已审核·已调整', { exact: true }).waitFor();
             await page.getByRole('button', { name: '判错了' }).waitFor();
+            await page.getByRole('region', { name: '深度报告' }).waitFor();
             if (await page.getByRole('heading', { name: 'AI 分析' }).count() !== 0) {
               throw new Error('Legacy AI analysis section must stay hidden on v3 detail');
             }
