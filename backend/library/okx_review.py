@@ -33,6 +33,52 @@ from backend.features.hourly import HOUR
 from backend.library.cycle_detector import DAY
 from backend.library.cycle_profiles import profile_query, pump_window, segments
 
+try:
+    from backend.library.wicks import (
+        WICK_BODY_RATIO,
+        eff_high as _wick_eff_high,
+        eff_low as _wick_eff_low,
+        is_lower_wick as _wick_is_lower_wick,
+        is_upper_wick as _wick_is_upper_wick,
+    )
+except ImportError:  # pragma: no cover - fallback before Branch A merges
+    WICK_BODY_RATIO = 1.05
+
+    def _wick_valid(value: Any) -> bool:
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            return False
+        return math.isfinite(v) and v > 0
+
+    def _wick_is_lower_wick(
+        o: float | None, lo: float | None, c: float | None
+    ) -> bool:
+        o_val = o if _wick_valid(o) else c
+        if not (_wick_valid(o_val) and _wick_valid(lo) and _wick_valid(c)):
+            return False
+        return min(float(o_val), float(c)) > float(lo) * WICK_BODY_RATIO
+
+    def _wick_is_upper_wick(
+        o: float | None, hi: float | None, c: float | None
+    ) -> bool:
+        o_val = o if _wick_valid(o) else c
+        if not (_wick_valid(o_val) and _wick_valid(hi) and _wick_valid(c)):
+            return False
+        return float(hi) > max(float(o_val), float(c)) * WICK_BODY_RATIO
+
+    def _wick_eff_low(o: float | None, lo: float | None, c: float | None) -> float:
+        o_val = o if _wick_valid(o) else c
+        if _wick_is_lower_wick(o_val, lo, c):
+            return min(float(o_val), float(c))
+        return float(lo)
+
+    def _wick_eff_high(o: float | None, hi: float | None, c: float | None) -> float:
+        o_val = o if _wick_valid(o) else c
+        if _wick_is_upper_wick(o_val, hi, c):
+            return max(float(o_val), float(c))
+        return float(hi)
+
 log = logging.getLogger(__name__)
 
 # Advisory locks: 420240 is shared with okx_v3 hourly tick for cycle mutations;
@@ -44,7 +90,7 @@ PROMPT_VERSION = "okx-cycle-review-v1"
 DEFAULT_EXTERNAL_MODEL = "claude-opus-5-5"
 MAX_EXTERNAL_ATTEMPTS = 3
 
-CLAIM_LEASE_DURATION = timedelta(minutes=20)
+CLAIM_LEASE_DURATION = timedelta(minutes=30)
 FINAL_DELAY = timedelta(hours=48)
 CASE_MIN_WINDOW = 7 * DAY
 ERROR_RETRY_COOLDOWN = timedelta(hours=1)
@@ -70,11 +116,11 @@ MIN_FALL_GIVEBACK = 0.50
 SNAP_TOLERANCE = timedelta(hours=2)
 MATERIAL_TIME_DELTA = timedelta(hours=4)
 MATERIAL_PRICE_DELTA = 0.05
-TIEBREAKER_SHIFT_HOURS = 12.0
+HIGH_RISK_REJECT_RISE_PCT = 50.0
+HIGH_RISK_START_SHIFT_HOURS = 24.0
 MERGE_NEXT_MAX_GAP = timedelta(hours=48)
 
-WICK_BODY_RATIO = 1.05
-ZIGZAG_PCT = 0.10
+ZIGZAG_PCT = 0.07
 MAX_USER_NOTE_LEN = 200
 
 BJT = timezone(timedelta(hours=8))
@@ -87,6 +133,15 @@ _VALID_ERRORS = frozenset(
 _PIVOT_RE = re.compile(r"^[pP](\d+)$")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _WS_RE = re.compile(r"\s+")
+
+_TEMPFAIL_PREFIXES = (
+    "rate_limit",
+    "usage_limit",
+    "subscription_limit",
+    "timeout",
+    "cli_rc_",
+    "spawn_failed",
+)
 
 _TEMPFAIL_REASON_SUBSTRINGS = (
     "5-hour limit",
@@ -242,6 +297,13 @@ def _blocking_review_sql(review_alias: str, cycle_alias: str) -> str:
     """True when a review row covers the cycle's current state."""
     return (
         f"({review_alias}.verdict <> 'error' "
+        f"AND NOT ("
+        f"    {review_alias}.verdict = 'merge_next' "
+        f"    AND ("
+        f"        ({review_alias}.new_bounds->>'end_at') IS NULL "
+        f"        OR {review_alias}.reviewed_at < {cycle_alias}.end_at"
+        f"    )"
+        f") "
         f"AND NOT EXISTS ("
         f"    SELECT 1 FROM okxlib.library_cycle_feedback uf "
         f"    WHERE uf.cycle_id = {cycle_alias}.id "
@@ -252,35 +314,58 @@ def _blocking_review_sql(review_alias: str, cycle_alias: str) -> str:
 
 
 ELIGIBLE_CYCLES_SQL = f"""
-SELECT c.*
-FROM okxlib.library_cycles c
-{OKXLIB_WINDOW_JOINS}
-WHERE c.direction = 'up'
-  AND c.status = 'complete'
-  AND c.end_at IS NOT NULL
-  AND coalesce(c.end_reason, '') <> 'unverified'
-  AND c.end_at <= $1
-  AND win.win_end IS NOT NULL
-  AND win.win_end <= $4
-  AND NOT EXISTS (
-      SELECT 1 FROM okxlib.library_cycle_reviews r
-      WHERE r.cycle_id = c.id AND {_blocking_review_sql("r", "c")}
-  )
-  AND NOT EXISTS (
-      SELECT 1 FROM okxlib.library_cycle_reviews r
-      WHERE r.cycle_id = c.id AND r.verdict = 'error' AND r.reviewed_at > $2
-  )
-  AND (
-      SELECT count(*) FROM okxlib.library_cycle_reviews r
-      WHERE r.cycle_id = c.id AND r.verdict = 'error'
-  ) < {MAX_ERROR_ROWS}
-  AND NOT (c.id = ANY($3::bigint[]))
-  AND NOT EXISTS (
-      SELECT 1 FROM okxlib.library_cycle_review_claims cl
-      WHERE cl.cycle_id = c.id
-        AND (cl.claimed_until > $4 OR cl.attempts >= {MAX_EXTERNAL_ATTEMPTS})
-  )
-ORDER BY c.trigger_at ASC, c.id ASC
+WITH candidates AS (
+    SELECT c.*,
+           EXISTS (
+               SELECT 1 FROM okxlib.library_cycle_feedback uf
+               WHERE uf.cycle_id = c.id
+                 AND uf.source = 'user'
+                 AND uf.resolved_at IS NULL
+           ) AS has_open_user_feedback,
+           ROW_NUMBER() OVER (
+               PARTITION BY c.symbol
+               ORDER BY
+                   EXISTS (
+                       SELECT 1 FROM okxlib.library_cycle_feedback uf
+                       WHERE uf.cycle_id = c.id
+                         AND uf.source = 'user'
+                         AND uf.resolved_at IS NULL
+                   ) DESC,
+                   c.trigger_at DESC,
+                   c.id DESC
+           ) AS sym_rank
+    FROM okxlib.library_cycles c
+    {OKXLIB_WINDOW_JOINS}
+    WHERE c.direction = 'up'
+      AND c.status = 'complete'
+      AND c.end_at IS NOT NULL
+      AND coalesce(c.end_reason, '') <> 'unverified'
+      AND coalesce(c.evaluated_at, c.end_at) <= $1
+      AND win.win_end IS NOT NULL
+      AND win.win_end <= $4
+      AND NOT EXISTS (
+          SELECT 1 FROM okxlib.library_cycle_reviews r
+          WHERE r.cycle_id = c.id AND {_blocking_review_sql("r", "c")}
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM okxlib.library_cycle_reviews r
+          WHERE r.cycle_id = c.id AND r.verdict = 'error' AND r.reviewed_at > $2
+      )
+      AND (
+          SELECT count(*) FROM okxlib.library_cycle_reviews r
+          WHERE r.cycle_id = c.id AND r.verdict = 'error'
+      ) < {MAX_ERROR_ROWS}
+      AND NOT (c.id = ANY($3::bigint[]))
+      AND NOT EXISTS (
+          SELECT 1 FROM okxlib.library_cycle_review_claims cl
+          WHERE cl.cycle_id = c.id
+            AND (cl.claimed_until > $4 OR cl.attempts >= {MAX_EXTERNAL_ATTEMPTS})
+      )
+)
+SELECT *
+FROM candidates
+WHERE sym_rank = 1
+ORDER BY has_open_user_feedback DESC, trigger_at DESC, id DESC
 LIMIT $5
 """
 
@@ -659,42 +744,38 @@ def is_limit_error_text(text: str) -> bool:
 
 
 def is_tempfail_response(item: Mapping[str, Any]) -> bool:
-    """True when an external worker item failed transiently (not a bad verdict)."""
-    if item.get("tempfail") is True:
-        return True
+    """True only for explicit transient quota/timeout/CLI failures (not parse bugs)."""
     if item.get("rate_limited") is True:
         return True
-    err = str(item.get("error") or "")
-    if err and item.get("response") is None:
+    err = str(item.get("error") or "").strip()
+    low = err.lower()
+    has_transient_prefix = any(low.startswith(p) for p in _TEMPFAIL_PREFIXES)
+    if has_transient_prefix or (err and is_limit_error_text(err)):
         return True
-    return bool(err and is_limit_error_text(err))
+    if item.get("tempfail") is True and not err:
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
-# Wick & OHLCV bar helpers (aligned with frozen WICK_BODY_RATIO = 1.05)
+# Wick & OHLCV bar helpers (delegates to frozen backend.library.wicks)
 # ---------------------------------------------------------------------------
 
 
 def _is_lower_wick(bar: tuple[datetime, float, float, float, float]) -> bool:
-    _, o, _h, lo, c = bar
-    body_lo = min(o, c)
-    return _finite_pos(lo) and body_lo > lo * WICK_BODY_RATIO
+    return bool(_wick_is_lower_wick(bar[1], bar[3], bar[4]))
 
 
 def _is_upper_wick(bar: tuple[datetime, float, float, float, float]) -> bool:
-    _, o, h, _lo, c = bar
-    body_hi = max(o, c)
-    return _finite_pos(body_hi) and h > body_hi * WICK_BODY_RATIO
+    return bool(_wick_is_upper_wick(bar[1], bar[2], bar[4]))
 
 
 def _non_wick_high(bar: tuple[datetime, float, float, float, float]) -> float:
-    _, o, h, _lo, c = bar
-    return max(o, c) if _is_upper_wick(bar) else h
+    return float(_wick_eff_high(bar[1], bar[2], bar[4]))
 
 
 def _non_wick_low(bar: tuple[datetime, float, float, float, float]) -> float:
-    _, o, _h, lo, c = bar
-    return min(o, c) if _is_lower_wick(bar) else lo
+    return float(_wick_eff_low(bar[1], bar[3], bar[4]))
 
 
 def _is_wick_bar(bar: tuple[datetime, float, float, float, float]) -> bool:
@@ -1012,10 +1093,16 @@ def _prior_30d_context_note(
     if rise_pct >= PRIOR_30D_MAX_RISE_PCT:
         return None
     prior_lo = start_at - PRIOR_30D_LOOKBACK
-    prior_bars = [b for b in bars if prior_lo <= b[0] < start_at]
+    prior_bars = [
+        b for b in bars if prior_lo <= b[0] < start_at and not _is_wick_bar(b)
+    ]
     if not prior_bars:
         return None
-    rise_bars = [b for b in bars if start_at <= b[0] <= top_at]
+    rise_bars = [
+        b for b in bars if start_at <= b[0] <= top_at and not _is_wick_bar(b)
+    ]
+    if not rise_bars:
+        rise_bars = [b for b in bars if start_at <= b[0] <= top_at]
     if not rise_bars:
         return None
     top_close = max(b[4] for b in rise_bars)
@@ -1382,9 +1469,6 @@ def check_detector_baseline(
     start_bar = bar_by_time.get(start_t)
     if start_bar is not None and _is_lower_wick(start_bar):
         return False, "other", "程序原起涨点位于下插针 K 线上。"
-    end_bar = bar_by_time.get(end_t)
-    if end_bar is not None and _is_lower_wick(end_bar):
-        return False, "other", "程序原结束点位于下插针 K 线上。"
 
     rise_bars = [b for b in bars if start_t <= b[0] <= top_t]
     fall_bars = [b for b in bars if top_t < b[0] <= end_t]
@@ -1625,14 +1709,23 @@ def validate_and_snap_verdict(
         return ValidationResult(
             False, "invalid", error, reason, validation_error="top_not_span_max"
         )
+    min_non_wick_low = min(_non_wick_low(b) for b in rise_bars)
+    if min_non_wick_low < start_p * 0.995:
+        return ValidationResult(
+            False,
+            "invalid",
+            error,
+            reason,
+            validation_error="start_undercut_before_top",
+        )
     fall_min_l = min(_non_wick_low(b) for b in fall_bars)
     if fall_min_l < end_p * 0.995:
         return ValidationResult(
             False, "invalid", error, reason, validation_error="end_not_fall_min"
         )
 
-    move_pct = (top_p / start_p - 1.0) * 100.0
-    if top_p / start_p - 1.0 < MIN_RISE_RATIO:
+    move_pct = top_p / start_p - 1.0
+    if move_pct < MIN_RISE_RATIO:
         return ValidationResult(
             False, "invalid", error, reason, validation_error="rise_below_20pct"
         )
@@ -1799,21 +1892,16 @@ def validate_and_snap_verdict(
 def _needs_tiebreaker(cycle: Mapping[str, Any], result: ValidationResult) -> bool:
     if not result.valid:
         return False
-    if result.verdict in ("reject", "merge_next"):
-        return True
+    if result.verdict == "reject":
+        raw_rise = cycle.get("rise_pct")
+        if raw_rise is None and cycle.get("move_pct") is not None:
+            raw_rise = float(cycle["move_pct"]) * 100.0
+        return float(raw_rise or 0.0) >= HIGH_RISK_REJECT_RISE_PCT
     if result.verdict == "adjust" and result.new_bounds:
         old_s = _as_utc(cycle["start_at"])
-        old_t = _as_utc(cycle.get("top_at") or cycle["extreme_at"])
-        old_e = _as_utc(cycle["end_at"])
         new_s = _as_utc(result.new_bounds["start_at"])
-        new_t = _as_utc(result.new_bounds["extreme_at"])
-        new_e = _as_utc(result.new_bounds["end_at"])
-        max_shift_h = max(
-            abs((new_s - old_s).total_seconds()) / 3600.0,
-            abs((new_t - old_t).total_seconds()) / 3600.0,
-            abs((new_e - old_e).total_seconds()) / 3600.0,
-        )
-        return max_shift_h > TIEBREAKER_SHIFT_HOURS
+        shift_h = abs((new_s - old_s).total_seconds()) / 3600.0
+        return shift_h > HIGH_RISK_START_SHIFT_HOURS
     return False
 
 
@@ -2143,7 +2231,7 @@ async def _apply_merge_next(
     new_top_t, new_top_p = (
         (t_top_t, t_top_p) if t_top_p > c_top_p else (c_top_t, c_top_p)
     )
-    move_pct = (new_top_p / c_start_p - 1.0) * 100.0 if c_start_p > 0 else 0.0
+    move_pct = (new_top_p / c_start_p - 1.0) if c_start_p > 0 else 0.0
     hours_up = (new_top_t - c_start_t) / HOUR
     kind = "fast" if new_top_t - c_start_t <= DAY else "multi"
 
@@ -2276,10 +2364,16 @@ async def apply_review_decision(
             if not allow_rereview and not has_open_fb:
                 already = await conn.fetchval(
                     "SELECT EXISTS("
-                    "SELECT 1 FROM okxlib.library_cycle_reviews "
-                    "WHERE cycle_id = $1 AND verdict <> 'error'"
+                    "SELECT 1 FROM okxlib.library_cycle_reviews r "
+                    "WHERE r.cycle_id = $1 AND r.verdict <> 'error' "
+                    "  AND NOT ("
+                    "      r.verdict = 'merge_next' "
+                    "      AND ((r.new_bounds->>'end_at') IS NULL "
+                    "           OR r.reviewed_at < $2)"
+                    "  )"
                     ")",
                     cycle_id,
+                    cycle["end_at"],
                 )
                 if already:
                     await conn.execute(RELEASE_CLAIM_SQL, cycle_id)
@@ -2293,6 +2387,13 @@ async def apply_review_decision(
             reason = result.reason
 
             if verdict == "keep":
+                if cycle.get("profile") is None:
+                    prof = await _compute_okx_profile(conn, cycle)
+                    await conn.execute(
+                        UPDATE_CYCLE_PROFILE_SQL,
+                        cycle_id,
+                        json.dumps(prof, allow_nan=False),
+                    )
                 applied = True
             elif verdict == "adjust" and result.new_bounds is not None:
                 await _apply_bounds_and_recompute(conn, cycle, result.new_bounds)
@@ -2523,6 +2624,34 @@ async def apply_exported_responses(
                 )
                 continue
 
+            if item.get("error") and item.get("response") is None:
+                err_msg = str(item.get("error"))[:500]
+                err_res = ValidationResult(False, "error", "other", err_msg)
+                row = await apply_review_decision(
+                    conn,
+                    cycle_id,
+                    err_res,
+                    {"worker_error": err_msg, "attempt": attempt_num},
+                    now=now_utc,
+                    reviewed_at=reviewed_at_arg,
+                    model=item_model,
+                    prompt_version=item_pv,
+                    allow_rereview=True,
+                )
+                if row is not None:
+                    applied += 1
+                    verdicts["error"] = verdicts.get("error", 0) + 1
+                    details.append(
+                        {
+                            "cycle_id": cycle_id,
+                            "action": "recorded_error",
+                            "error": err_msg,
+                        }
+                    )
+                else:
+                    skipped += 1
+                continue
+
             cycle_row = await conn.fetchrow(
                 "SELECT * FROM okxlib.library_cycles WHERE id = $1",
                 cycle_id,
@@ -2576,9 +2705,14 @@ async def apply_exported_responses(
             candidate: ValidationResult,
             meta_in: dict[str, Any],
         ) -> tuple[ValidationResult, dict[str, Any]]:
-            if candidate.verdict == "keep" and not base_ok:
+            if candidate.verdict in ("keep", "invalid") and not base_ok:
                 out_m = dict(meta_in)
-                out_m["baseline_overridden_keep"] = True
+                key = (
+                    "baseline_overridden_keep"
+                    if candidate.verdict == "keep"
+                    else "baseline_overridden_invalid"
+                )
+                out_m[key] = True
                 out_m["baseline_error"] = base_err
                 return (
                     ValidationResult(True, "reject", base_err, base_reason),
@@ -2811,11 +2945,12 @@ async def undo_review(
                         "SET status = $2, "
                         "    sources = array_replace("
                         "sources, 'superseded_detector', 'detector'), "
-                        "    end_at = $3, updated_at = now() "
+                        "    end_at = $3, end_reason = $4, updated_at = now() "
                         "WHERE id = $1",
                         abs_id,
                         str(abs_b.get("status") or "complete"),
                         _as_utc(abs_b["end_at"]) if abs_b.get("end_at") else None,
+                        abs_b.get("end_reason"),
                     )
 
             await conn.execute(
@@ -2953,7 +3088,16 @@ async def _run_cli(args: argparse.Namespace) -> int:
     import asyncpg
 
     settings = get_settings()
-    pool = await asyncpg.create_pool(dsn=settings.database_url, min_size=1, max_size=4)
+    dsn = settings.database_url.get_secret_value()
+    pool = await asyncpg.create_pool(
+        dsn=dsn,
+        min_size=1,
+        max_size=4,
+        server_settings={
+            "application_name": "okxlib_review",
+            "statement_timeout": "30000",
+        },
+    )
     try:
         cids = parse_cycle_ids(args.cycle_ids)
         if args.export > 0:

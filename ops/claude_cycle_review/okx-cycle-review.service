@@ -9,8 +9,8 @@ User=root
 Group=root
 WorkingDirectory=/root/ops-tools
 Environment=HOME=/root
-Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-Environment=CLAUDE_BIN=/root/.local/bin/claude
+Environment=PATH=/root/.nvm/versions/node/v26.13.0/bin:/root/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=CLAUDE_BIN=/root/.nvm/versions/node/v26.13.0/bin/claude
 Environment=API_CONTAINER=sentinelperp-api-1
 Environment=HELPER=/root/ops-tools/okx_cycle_review_helper.py
 Environment=EXPORT_BATCH=3

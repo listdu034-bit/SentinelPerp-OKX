@@ -79,6 +79,10 @@ LEFT JOIN LATERAL (
     FROM okxlib.library_cycle_reviews r
     WHERE r.cycle_id = c.id
       AND r.applied IS TRUE
+      AND NOT (
+          r.verdict = 'merge_next'
+          AND ((r.new_bounds->>'end_at') IS NULL OR r.reviewed_at < c.end_at)
+      )
     ORDER BY r.id DESC
     LIMIT 1
 ) rev ON true
@@ -114,7 +118,8 @@ WITH filtered AS (
     {LATEST_APPLIED_REVIEW_JOIN}
     {OPEN_FEEDBACK_JOIN}
     WHERE {COMPLETE}
-      AND c.end_at <= now() - INTERVAL '{FINAL_DELAY_HOURS} hours'
+      AND coalesce(c.evaluated_at, c.end_at)
+          <= now() - INTERVAL '{FINAL_DELAY_HOURS} hours'
       AND win.win_end IS NOT NULL
       AND win.win_end <= now()
       AND ($5::boolean OR rev.review_verdict IN {REVIEWED_VERDICTS})
@@ -155,7 +160,8 @@ WITH reviewed AS (
     {OKXLIB_WINDOW_JOINS}
     {LATEST_APPLIED_REVIEW_JOIN}
     WHERE {COMPLETE}
-      AND c.end_at <= now() - INTERVAL '{FINAL_DELAY_HOURS} hours'
+      AND coalesce(c.evaluated_at, c.end_at)
+          <= now() - INTERVAL '{FINAL_DELAY_HOURS} hours'
       AND win.win_end IS NOT NULL
       AND win.win_end <= now()
       AND rev.review_verdict IN {REVIEWED_VERDICTS}
@@ -176,6 +182,13 @@ WITH reviewed AS (
                   SELECT 1 FROM okxlib.library_cycle_reviews r
                   WHERE r.cycle_id = okxlib.library_cycles.id
                     AND r.verdict <> 'error'
+                    AND NOT (
+                        r.verdict = 'merge_next'
+                        AND (
+                            (r.new_bounds->>'end_at') IS NULL
+                            OR r.reviewed_at < okxlib.library_cycles.end_at
+                        )
+                    )
               )
         ) AS pending_review
     FROM okxlib.library_cycles

@@ -17,12 +17,14 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import sys
 from datetime import datetime, timezone
 from typing import Any
 
 EXIT_RATE_LIMITED = 75
 DEFAULT_MODEL = "claude-opus-5-5"
+DEFAULT_CLAUDE_BIN = "/root/.nvm/versions/node/v26.13.0/bin/claude"
 MODEL_LABEL_SUFFIX = " (claude-code)"
 DEFAULT_PARALLEL = 2
 MAX_PARALLEL = 4
@@ -150,6 +152,11 @@ def extract_verdict_object(
     return extract_json_object(stdout_text, direct_keys=("verdict", "error"))
 
 
+def default_claude_bin() -> str:
+    """Resolve `claude` on PATH with US host NVM install fallback."""
+    return shutil.which("claude") or DEFAULT_CLAUDE_BIN
+
+
 def build_claude_command(
     *,
     claude_bin: str,
@@ -177,6 +184,8 @@ def build_claude_command(
         "--strict-mcp-config",
         "--mcp-config",
         EMPTY_MCP_CONFIG,
+        "--permission-mode",
+        "dontAsk",
         "--no-session-persistence",
     ]
 
@@ -250,6 +259,7 @@ async def run_one(
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            cwd="/tmp",
             env=_subprocess_env(),
         )
     except OSError as exc:
@@ -283,7 +293,7 @@ async def run_one(
                 "model": model_label,
                 "prompt_version": prompt_version,
                 "tempfail": True,
-                "error": f"claude timed out after {timeout:.0f}s",
+                "error": f"timeout: claude timed out after {timeout:.0f}s",
             },
             False,
         )
@@ -331,7 +341,7 @@ async def run_one(
                 "prompt_version": prompt_version,
                 "tempfail": True,
                 "rate_limited": True,
-                "error": f"subscription_limit: {snippet}",
+                "error": f"rate_limit: {snippet}",
             },
             True,
         )
@@ -339,8 +349,11 @@ async def run_one(
     detail = (
         err
         or stderr_text.strip().replace("\n", " ")[:200]
-        or f"claude exited with code {proc.returncode}"
+        or f"cli_rc_{proc.returncode}: claude exited with code {proc.returncode}"
     )
+    is_transient = proc.returncode != 0
+    if is_transient and not detail.startswith("cli_rc_"):
+        detail = f"cli_rc_{proc.returncode}: {detail}"
     _log(
         f"failed cycle_id={cycle_id} symbol={symbol} rc={proc.returncode} "
         f"detail={detail}"
@@ -350,7 +363,7 @@ async def run_one(
             "cycle_id": cycle_id,
             "model": model_label,
             "prompt_version": prompt_version,
-            "tempfail": True,
+            "tempfail": is_transient,
             "error": detail,
         },
         False,
@@ -360,11 +373,12 @@ async def run_one(
 async def process_batch(
     items: list[dict[str, Any]],
     *,
-    claude_bin: str = "/root/.local/bin/claude",
+    claude_bin: str | None = None,
     model: str = DEFAULT_MODEL,
     parallel: int = DEFAULT_PARALLEL,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> tuple[list[dict[str, Any]], bool]:
+    resolved_bin = claude_bin or default_claude_bin()
     sem = asyncio.Semaphore(max(1, min(int(parallel), MAX_PARALLEL)))
     limit_hit = asyncio.Event()
 
@@ -372,7 +386,7 @@ async def process_batch(
         async with sem:
             return await run_one(
                 item,
-                claude_bin=claude_bin,
+                claude_bin=resolved_bin,
                 model=model,
                 timeout=timeout,
                 limit_hit=limit_hit,
@@ -413,8 +427,8 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--claude-bin",
-        default="/root/.local/bin/claude",
-        help="path to claude CLI binary (default: /root/.local/bin/claude)",
+        default=default_claude_bin(),
+        help="path to claude CLI binary (defaults to PATH or US NVM fallback)",
     )
     return parser.parse_args(argv)
 
