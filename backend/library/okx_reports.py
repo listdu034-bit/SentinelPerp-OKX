@@ -41,6 +41,7 @@ import asyncpg
 
 from backend.config.settings import get_settings
 from backend.library.okx_report_pack import (
+    CROWD_CHG_THRESHOLD_PCT,
     MAX_PHASES,
     OKX_NEUTRAL_FUNDING_PCT,
     OKX_TOP_POS_LS_1M_START,
@@ -56,7 +57,7 @@ UTC = timezone.utc
 
 # Advisory lock for okxlib reports (next after okx_v3=420240 and okx_review=420241).
 LOCK = 420242
-REPORT_PROMPT_VERSION = "okx-cycle-report-v2"
+REPORT_PROMPT_VERSION = "okx-cycle-report-v3"
 DEFAULT_WRITER_MODEL = "gemini (advisor agy)"
 LEAD_AUDITOR_MODEL = "lead claude-opus-5-5"
 CLAIM_LEASE_DURATION = timedelta(minutes=30)
@@ -64,6 +65,9 @@ MAX_REPORT_ATTEMPTS = 3
 MIN_LIQ_VOL_SHARE_PCT = 1.0
 NEUTRAL_FUNDING_CLAMP_PCT = OKX_NEUTRAL_FUNDING_PCT
 MAX_LEAD_NOTE_LEN = 500
+MAX_ONE_LINER_CHARS = 120
+MAX_PHASE_DRIVER_CHARS = 160
+MAX_HYPOTHESES = 1
 VALID_STATUSES: tuple[str, ...] = (
     "pending",
     "running",
@@ -98,6 +102,7 @@ FALL_DRIVER_TAGS: frozenset[str] = frozenset(
         "long_liq_cascade",
         "short_attack",
         "squeeze_bounce_bleed",
+        "perp_flow_unexplained",
     }
 )
 CROWD_PATTERN_TAGS: frozenset[str] = frozenset(
@@ -106,6 +111,7 @@ CROWD_PATTERN_TAGS: frozenset[str] = frozenset(
         "retail_fomo_chase",
         "whale_retail_diverge",
         "broad_consensus_long",
+        "no_clear_crowd_signal",
         "data_insufficient",
     }
 )
@@ -130,6 +136,7 @@ TAG_LABELS_ZH: dict[str, str] = {
     "retail_fomo_chase": "全部账户追涨接盘",
     "whale_retail_diverge": "大户与全部账户分化",
     "broad_consensus_long": "全市场一致偏多",
+    "no_clear_crowd_signal": "人群无明显信号",
     "data_insufficient": "数据不足",
 }
 
@@ -222,7 +229,11 @@ REPORT_WRITER_JSON_SCHEMA: dict[str, Any] = {
                 },
             },
         },
-        "hypotheses": {"type": "array", "items": {"type": "string"}},
+        "hypotheses": {
+            "type": "array",
+            "maxItems": MAX_HYPOTHESES,
+            "items": {"type": "string"},
+        },
         "post_end_state": {"type": "string"},
         "data_gaps_note": {"type": "string"},
     },
@@ -232,16 +243,18 @@ WRITER_SYSTEM_PROMPT = (
     "你是加密货币永续合约一线交易员兼复盘研究员，负责根据程序算好的 OKX 数据包写一份"
     "「谁推动了价格、谁在开平仓、谁被清」的简体中文周期复盘笔记。\n\n"
     "写法风格（像交易员复盘笔记，短、准、具体，绝不写空话套话）：\n"
-    "- one_liner：一句话说清这轮从起涨到见顶再到回落的主驱动与结果。\n"
+    "- one_liner：不超过 120 字，一句话说清起涨到见顶再到回落的主驱动与结果。\n"
     "- phases（最多 8 段，严格对应数据包逐段汇总）：每段填 label（如蓄势/起爆/拉升/"
-    "见顶/下跌/震荡）和单个简洁字段 driver——只说谁推动了价格（主动买卖 delta 及占比、"
-    "oi_coin 开平仓、空爆/多爆占成交比、盘口变薄/变厚与 OBI、资金费率/基差）；"
-    "平静横盘段最多写一句短句；若数据不足以判断谁推动，直接写「数据不足以判断」，"
-    "平静横盘或数据不足段 evidence 可留空数组 []，勿凑数。\n"
+    "见顶/下跌/震荡）和单个简洁字段 driver——每段 driver ≤ 160 字且 ≤ 2 句短句；"
+    "平静/横盘震荡段 ≤ 1 句；周期结束点（cycle_end_bj）之后的阶段每段 ≤ 1 句；"
+    "只说谁推动了价格（主动买卖 delta 及占比、oi_coin 开平仓、空爆/多爆占成交比、"
+    "盘口变薄/变厚与 OBI、资金费率/基差）；若数据不足以判断谁推动，直接写"
+    "「数据不足以判断」，平静横盘或数据不足段 evidence 可留空数组 []，勿凑数。\n"
     "- anomalies：仅在某指标确属极端（如分位 >=85% 或 <=15%，且样本 >=10）时写；"
     "无极端偏离或样本不足直接返回空数组 []。\n"
-    "- hypotheses：合约流已能解释时直接返回空数组 []；只有数据证明不了的推测"
-    "（如现货推动、消息面）才放入并标注推测。\n"
+    "- hypotheses：默认返回空数组 []，最多 1 条。凡涉及「现货/外部/跨所/其他交易所」"
+    "的推测，仅在对应 rise_driver（或下跌侧推测对应的 fall_driver）包含 "
+    "perp_flow_unexplained（合约数据不足以归因）时才允许填写。\n"
     "- post_end_state：用一句客观事实交代「结束后状态（截至数据包结束时间）」的价格、"
     "持仓(币)、费率与多空状态，绝不做未来预测，不写观察建议。\n"
     "- data_gaps_note：如实披露数据包给出的所有数据缺口、数据来源与下限说明。\n\n"
@@ -279,8 +292,16 @@ WRITER_SYSTEM_PROMPT = (
     "10. tags 严格匹配数据：无爆仓禁选爆仓/逼空标签；无盘口禁选 thin_book_spike；"
     "无成交或 delta<=0 禁选 active_chase_buy；最高费率<=0.01% 禁选 "
     "long_crowding_exhaustion；short_squeeze/short_capitulation/long_liq_cascade "
-    "须对应爆仓占成交 >=1%；缺大户持仓比禁选 whale_retail_diverge；"
-    "全部账户与大户持仓比都缺失时 crowd_pattern 必须为 data_insufficient。\n"
+    "须对应爆仓占成交 >=1%。crowd_pattern 严格按起涨→见顶变化方向校验"
+    "（禁止按绝对值高低差判分化）：\n"
+    "    - whale_retail_diverge：仅当 crowd_diverge=True"
+    "（account_ls_chg_pct 与 tpos_chg_pct 均存在、方向相反且各自幅度 >=10%）；\n"
+    "    - broad_consensus_long：仅当 account_ls_chg_pct >= +10% 且 "
+    "tpos_chg_pct >= +10%；\n"
+    "    - retail_contrarian：仅当 account_ls_chg_pct <= -10%；\n"
+    "    - retail_fomo_chase：仅当 account_ls_chg_pct >= +10%；\n"
+    "    - data_insufficient：全部账户与大户持仓比都缺失时必选；\n"
+    "    - no_clear_crowd_signal（人群无明显信号）：以上门槛均未满足时必须选此项。\n"
     "11. 系统无现货数据，基差为标记价对指数价基差（bps）。"
     "绝不得在正文断定「现货主导」「现货推动」「现货拉盘」「现货砸盘」"
     "（只可在 hypotheses 中标注假设）。"
@@ -328,6 +349,10 @@ _SPOT_OVERCLAIM_PHRASES: tuple[str, ...] = (
     "现货拉盘",
     "现货砸盘",
 )
+
+_EXTERNAL_HYPOTHESIS_RE = re.compile(r"现货|外部|跨所|其他交易所")
+_FALL_SIDE_HYP_RE = re.compile(r"下跌|砸盘|抛压|卖盘|卖出|出货|回落|崩盘")
+_RISE_SIDE_HYP_RE = re.compile(r"上涨|拉升|拉盘|买盘|买入|推升|起爆|冲高")
 
 _NO_LIQ_DENIAL_PHRASES: tuple[str, ...] = (
     "没有爆仓",
@@ -837,9 +862,13 @@ def _lint_tags_against_pack(
                     }
                 )
 
-    # Crowd pattern gates (§2.2)
+    # Crowd pattern directional gates (start -> top precomputed changes)
     has_acc = bool(gaps.get("has_account_ls"))
     has_tpos = bool(gaps.get("has_top_position_ls"))
+    acc_chg = s2t.get("account_ls_chg_pct")
+    tpos_chg = s2t.get("tpos_chg_pct")
+    crowd_diverge = bool(s2t.get("crowd_diverge"))
+
     if not has_acc and not has_tpos and cp != "data_insufficient":
         faults.append(
             {
@@ -851,12 +880,59 @@ def _lint_tags_against_pack(
                 ),
             }
         )
-    if cp == "whale_retail_diverge" and not has_tpos:
+    if cp == "whale_retail_diverge" and not crowd_diverge:
         faults.append(
             {
                 "category": "tags_mismatch",
                 "location": "tags.crowd_pattern",
-                "detail": "缺少大户持仓比数据，禁止选用 whale_retail_diverge",
+                "detail": (
+                    "起涨→见顶 crowd_diverge=False"
+                    f"（account_ls_chg_pct={acc_chg}%, tpos_chg_pct={tpos_chg}%），"
+                    "禁止选用 whale_retail_diverge（请改用 no_clear_crowd_signal）"
+                ),
+            }
+        )
+    elif cp == "retail_contrarian" and (
+        acc_chg is None or float(acc_chg) > -CROWD_CHG_THRESHOLD_PCT
+    ):
+        faults.append(
+            {
+                "category": "tags_mismatch",
+                "location": "tags.crowd_pattern",
+                "detail": (
+                    f"起涨→见顶 account_ls_chg_pct={acc_chg}% 未达到 <= -10%，"
+                    "禁止选用 retail_contrarian（请改用 no_clear_crowd_signal）"
+                ),
+            }
+        )
+    elif cp == "retail_fomo_chase" and (
+        acc_chg is None or float(acc_chg) < CROWD_CHG_THRESHOLD_PCT
+    ):
+        faults.append(
+            {
+                "category": "tags_mismatch",
+                "location": "tags.crowd_pattern",
+                "detail": (
+                    f"起涨→见顶 account_ls_chg_pct={acc_chg}% 未达到 >= +10%，"
+                    "禁止选用 retail_fomo_chase（请改用 no_clear_crowd_signal）"
+                ),
+            }
+        )
+    elif cp == "broad_consensus_long" and (
+        acc_chg is None
+        or tpos_chg is None
+        or float(acc_chg) < CROWD_CHG_THRESHOLD_PCT
+        or float(tpos_chg) < CROWD_CHG_THRESHOLD_PCT
+    ):
+        faults.append(
+            {
+                "category": "tags_mismatch",
+                "location": "tags.crowd_pattern",
+                "detail": (
+                    f"起涨→见顶 account_ls_chg_pct={acc_chg}%, "
+                    f"tpos_chg_pct={tpos_chg}% 未同时达到 >= +10%，"
+                    "禁止选用 broad_consensus_long（请改用 no_clear_crowd_signal）"
+                ),
             }
         )
 
@@ -935,6 +1011,17 @@ def lint_report(
                 "detail": "one_liner 不能为空",
             }
         )
+    elif len(report["one_liner"].strip()) > MAX_ONE_LINER_CHARS:
+        faults.append(
+            {
+                "category": "too_long",
+                "location": "one_liner",
+                "detail": (
+                    f"one_liner 过长（{len(report['one_liner'].strip())} 字 "
+                    f"> {MAX_ONE_LINER_CHARS} 字上限）"
+                ),
+            }
+        )
     if (
         not isinstance(report["post_end_state"], str)
         or not report["post_end_state"].strip()
@@ -1005,6 +1092,17 @@ def lint_report(
                         "detail": "阶段 driver 不能为空（可写「数据不足以判断」）",
                     }
                 )
+            elif len(p_rep["driver"].strip()) > MAX_PHASE_DRIVER_CHARS:
+                faults.append(
+                    {
+                        "category": "too_long",
+                        "location": f"{p_pack['id']}.driver",
+                        "detail": (
+                            f"driver 过长（{len(p_rep['driver'].strip())} 字 "
+                            f"> {MAX_PHASE_DRIVER_CHARS} 字上限，须精简至 ≤2 句短句）"
+                        ),
+                    }
+                )
 
     tags = report.get("tags")
     if not isinstance(tags, Mapping):
@@ -1054,6 +1152,64 @@ def lint_report(
                 }
             )
         faults.extend(_lint_tags_against_pack(pack, tags))
+
+    # Hypotheses count & external/spot gate
+    hyps = report.get("hypotheses")
+    if not isinstance(hyps, list):
+        faults.append(
+            {
+                "category": "other",
+                "location": "hypotheses",
+                "detail": "hypotheses 必须是数组（默认为 []）",
+            }
+        )
+    else:
+        if len(hyps) > MAX_HYPOTHESES:
+            faults.append(
+                {
+                    "category": "hypothesis_overclaim",
+                    "location": "hypotheses",
+                    "detail": (
+                        f"hypotheses 最多 {MAX_HYPOTHESES} 条"
+                        f"（默认为 []，实际 {len(hyps)} 条）"
+                    ),
+                }
+            )
+        rise_tags_set = (
+            set(tags.get("rise_driver") or ()) if isinstance(tags, Mapping) else set()
+        )
+        fall_tags_set = (
+            set(tags.get("fall_driver") or ()) if isinstance(tags, Mapping) else set()
+        )
+        for idx, hyp in enumerate(hyps):
+            h_txt = str(hyp or "")
+            if not _EXTERNAL_HYPOTHESIS_RE.search(h_txt):
+                continue
+            has_fall_cue = bool(_FALL_SIDE_HYP_RE.search(h_txt))
+            has_rise_cue = bool(_RISE_SIDE_HYP_RE.search(h_txt))
+            if has_fall_cue and not has_rise_cue:
+                allowed = "perp_flow_unexplained" in fall_tags_set
+                need_field = "fall_driver"
+            elif has_rise_cue and not has_fall_cue:
+                allowed = "perp_flow_unexplained" in rise_tags_set
+                need_field = "rise_driver"
+            else:
+                allowed = (
+                    "perp_flow_unexplained" in rise_tags_set
+                    or "perp_flow_unexplained" in fall_tags_set
+                )
+                need_field = "rise_driver 或 fall_driver"
+            if not allowed:
+                faults.append(
+                    {
+                        "category": "hypothesis_overclaim",
+                        "location": f"hypotheses[{idx}]",
+                        "detail": (
+                            "涉及现货/外部/跨所/其他交易所的推测，"
+                            f"仅当 {need_field} 包含 perp_flow_unexplained 时允许"
+                        ),
+                    }
+                )
 
     # OKX data quality & gap disclosures (P1-2: no_*, no_*_before:*, partial_*:*)
     dq = set(pack.get("data_quality") or ())
@@ -1419,8 +1575,6 @@ def collect_lint_warnings(
                 warnings.append(
                     f"过度归因：{pid} 写「获利盘回吐」但 oi_coin 未下降 ({oic_chg}%)"
                 )
-        if len(drv) > 260:
-            warnings.append(f"篇幅偏长：{pid} driver 共 {len(drv)} 字，建议精简")
 
     # §2.6: cycle_high_exceeds_top not mentioned
     win = pack.get("window") or {}
