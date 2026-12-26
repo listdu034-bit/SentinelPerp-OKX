@@ -1,0 +1,12 @@
+unformatted: File would be reformatted
+   --> ops/claude_cycle_review/okx_advisor_review.py:688:9
+    |
+687 |
+    - def _sh(
+    -     cmd: Sequence[str], inp: str | None = None
+    - ) -> subprocess.CompletedProcess[str]:
+688 + def _sh(cmd: Sequence[str], inp: str | None = None) -> subprocess.CompletedProcess[str]:
+689 |     return subprocess.run(list(cmd), input=inp, capture_output=True, text=True)
+    |
+
+1 file would be reformatted, 324 files already formatted
