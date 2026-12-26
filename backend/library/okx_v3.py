@@ -36,6 +36,7 @@ from backend.library.cycle_detector import (
     ready_before,
 )
 from backend.library.cycles import MINUTE, final_minute
+from backend.library.okx_reports import invalidate_cycle_report
 
 OKXLIB_LOCK = 420240
 CASE_MIN_WINDOW = 7 * DAY
@@ -430,6 +431,8 @@ async def supersede_cycle(
             reason,
         )
         resolved_feedback_ids = [int(r["id"]) for r in fb_rows]
+
+    await invalidate_cycle_report(db, int(cycle_id))
 
     return {
         "cycle_id": int(cycle_id),

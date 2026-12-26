@@ -13,6 +13,7 @@ import math
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 
+import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
@@ -21,6 +22,7 @@ from backend.library.cycle_detector import DAY
 from backend.library.cycle_matches import RISE_BUCKETS
 from backend.library.cycle_profiles import segments
 from backend.library.cycle_types import CYCLE_TYPE_SQL
+from backend.library.okx_reports import TAG_LABELS_ZH
 from backend.library.okx_review import (
     BARS_SQL,
     FINAL_DELAY,
@@ -754,6 +756,89 @@ async def open_v3_cycles(
         "total": len(items),
         "as_of": now_utc.isoformat(),
     }
+
+
+PASSED_REPORT_SQL = """
+SELECT r.status,
+       r.markdown,
+       r.report,
+       r.writer_model,
+       r.updated_at,
+       r.last_cycle_start_at,
+       r.last_cycle_extreme_at,
+       r.last_cycle_end_at,
+       c.start_at,
+       c.extreme_at,
+       c.end_at
+FROM okxlib.library_cycle_reports r
+JOIN okxlib.library_cycles c ON c.id = r.cycle_id
+WHERE r.cycle_id = $1
+  AND r.status = 'passed'
+  AND c.direction = 'up'
+  AND c.status = 'complete'
+  AND c.end_at IS NOT NULL
+  AND coalesce(c.end_reason, '') <> 'unverified'
+  AND EXISTS (
+      SELECT 1 FROM okxlib.library_cycle_reviews rev
+      WHERE rev.cycle_id = c.id
+        AND rev.applied IS TRUE
+        AND (
+            rev.verdict IN ('keep', 'adjust')
+            OR (
+                rev.verdict = 'merge_next'
+                AND (rev.new_bounds->>'end_at') IS NOT NULL
+            )
+        )
+  )
+"""
+
+
+async def read_v3_cycle_report(db: Any, cycle_id: int) -> dict[str, Any] | None:
+    """Return lead-approved ``passed`` report payload, or ``None`` if unavailable."""
+    try:
+        row = await db.fetchrow(PASSED_REPORT_SQL, cycle_id)
+    except asyncpg.UndefinedTableError:
+        return None
+    if row is None:
+        return None
+    if (
+        (
+            row["last_cycle_start_at"] is not None
+            and row["last_cycle_start_at"] != row["start_at"]
+        )
+        or (
+            row["last_cycle_extreme_at"] is not None
+            and row["last_cycle_extreme_at"] != row["extreme_at"]
+        )
+        or (
+            row["last_cycle_end_at"] is not None
+            and row["last_cycle_end_at"] != row["end_at"]
+        )
+    ):
+        return None
+    report_obj = _decode_json(row["report"])
+    if isinstance(report_obj, dict):
+        existing_labels = report_obj.get("tag_labels")
+        merged_labels = (
+            dict(existing_labels) if isinstance(existing_labels, dict) else {}
+        )
+        merged_labels.update(TAG_LABELS_ZH)
+        report_obj = {**report_obj, "tag_labels": merged_labels}
+    return {
+        "status": "passed",
+        "markdown": str(row["markdown"] or ""),
+        "report": report_obj,
+        "writer_model": row["writer_model"],
+        "updated_at": _iso(row["updated_at"]),
+    }
+
+
+@router.get("/{cycle_id}/report")
+async def v3_cycle_report(cycle_id: int, db: DB):
+    payload = await read_v3_cycle_report(db, cycle_id)
+    if payload is None:
+        raise HTTPException(404, "Report not found")
+    return payload
 
 
 @router.get("/{cycle_id}/bars")

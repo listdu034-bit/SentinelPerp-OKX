@@ -32,6 +32,7 @@ from backend.config.settings import get_settings
 from backend.features.hourly import HOUR
 from backend.library.cycle_detector import DAY
 from backend.library.cycle_profiles import profile_query, pump_window, segments
+from backend.library.okx_reports import invalidate_cycle_report
 
 try:
     from backend.library.wicks import WICK_BODY_RATIO
@@ -2169,6 +2170,7 @@ async def _apply_bounds_and_recompute(
     )
     row["profile"] = prof
     gated = await _recompute_rebound_gate(conn, row)
+    await invalidate_cycle_report(conn, int(row["id"]))
     return dict(gated)
 
 
@@ -2197,6 +2199,7 @@ async def _supersede_okx_cycle(conn: Any, cycle_id: int) -> dict[str, Any] | Non
         "DELETE FROM okxlib.library_cycle_review_claims WHERE cycle_id = $1",
         cycle_id,
     )
+    await invalidate_cycle_report(conn, cycle_id)
     return dict(row)
 
 
@@ -2275,6 +2278,7 @@ async def _apply_merge_next(
             hours_down,
         )
         await _recompute_rebound_gate(conn, dict(updated))
+        await invalidate_cycle_report(conn, int(cycle["id"]))
         merge_info = {
             "absorbed_cycle_id": int(target["id"]),
             "absorbed_bounds": absorbed_snap,
@@ -2394,6 +2398,7 @@ async def apply_review_decision(
                 applied = True
             elif verdict == "reject":
                 await conn.execute(REJECT_CYCLE_SQL, cycle_id)
+                await invalidate_cycle_report(conn, cycle_id)
                 applied = True
             elif verdict == "merge_next" and result.merge_next_cycle_id is not None:
                 _, merge_info = await _apply_merge_next(
@@ -2939,12 +2944,14 @@ async def undo_review(
                         _as_utc(abs_b["end_at"]) if abs_b.get("end_at") else None,
                         abs_b.get("end_reason"),
                     )
+                    await invalidate_cycle_report(conn, abs_id)
 
             await conn.execute(
                 "UPDATE okxlib.library_cycle_reviews SET applied = FALSE WHERE id = $1",
                 int(rev["id"]),
             )
             await conn.execute(RELEASE_CLAIM_SQL, cycle_id)
+            await invalidate_cycle_report(conn, cycle_id)
             return {**summary, "undone": True}
 
 
