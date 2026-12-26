@@ -551,7 +551,7 @@ export interface V3StructuredReport {
   hypotheses?: string[];
   post_end_state?: string;
   data_gaps_note?: string;
-  tags?: Record<string, string | null | undefined>;
+  tags?: Record<string, string | string[] | null | undefined>;
   tag_labels?: Record<string, string>;
 }
 
