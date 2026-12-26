@@ -2138,6 +2138,36 @@ async def _recompute_rebound_gate(
     return updated if updated is not None else cycle
 
 
+async def _reset_okxlib_report_on_bounds_change(conn: Any, cycle_id: int) -> None:
+    """Reset an okxlib deep report to ``pending`` when cycle bounds change."""
+    has_tbl = await conn.fetchval(
+        "SELECT to_regclass('okxlib.library_cycle_reports') IS NOT NULL"
+    )
+    if not has_tbl:
+        return
+    await conn.execute(
+        """
+        UPDATE okxlib.library_cycle_reports
+        SET status = 'pending',
+            version = version + 1,
+            task_id = NULL,
+            pack = NULL,
+            report = NULL,
+            markdown = NULL,
+            audit = NULL,
+            lead_note = NULL,
+            auditor_model = NULL,
+            attempts = 0,
+            rewrite_count = 0,
+            claimed_until = NULL,
+            next_at = now(),
+            updated_at = now()
+        WHERE cycle_id = $1
+        """,
+        int(cycle_id),
+    )
+
+
 async def _apply_bounds_and_recompute(
     conn: Any,
     cycle: Mapping[str, Any],
@@ -2169,6 +2199,7 @@ async def _apply_bounds_and_recompute(
     )
     row["profile"] = prof
     gated = await _recompute_rebound_gate(conn, row)
+    await _reset_okxlib_report_on_bounds_change(conn, int(row["id"]))
     return dict(gated)
 
 
@@ -2275,6 +2306,7 @@ async def _apply_merge_next(
             hours_down,
         )
         await _recompute_rebound_gate(conn, dict(updated))
+        await _reset_okxlib_report_on_bounds_change(conn, int(cycle["id"]))
         merge_info = {
             "absorbed_cycle_id": int(target["id"]),
             "absorbed_bounds": absorbed_snap,
@@ -2945,6 +2977,8 @@ async def undo_review(
                 int(rev["id"]),
             )
             await conn.execute(RELEASE_CLAIM_SQL, cycle_id)
+            if rev["verdict"] in ("adjust", "merge_next"):
+                await _reset_okxlib_report_on_bounds_change(conn, cycle_id)
             return {**summary, "undone": True}
 
 

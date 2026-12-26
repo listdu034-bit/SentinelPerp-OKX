@@ -13,6 +13,7 @@ import math
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 
+import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
@@ -754,6 +755,69 @@ async def open_v3_cycles(
         "total": len(items),
         "as_of": now_utc.isoformat(),
     }
+
+
+PASSED_REPORT_SQL = """
+SELECT r.status,
+       r.markdown,
+       r.report,
+       r.writer_model,
+       r.updated_at,
+       r.last_cycle_start_at,
+       r.last_cycle_extreme_at,
+       r.last_cycle_end_at,
+       c.start_at,
+       c.extreme_at,
+       c.end_at
+FROM okxlib.library_cycle_reports r
+JOIN okxlib.library_cycles c ON c.id = r.cycle_id
+WHERE r.cycle_id = $1
+  AND r.status = 'passed'
+  AND c.direction = 'up'
+  AND c.status = 'complete'
+  AND c.end_at IS NOT NULL
+  AND coalesce(c.end_reason, '') <> 'unverified'
+"""
+
+
+async def read_v3_cycle_report(db: Any, cycle_id: int) -> dict[str, Any] | None:
+    """Return lead-approved ``passed`` report payload, or ``None`` if unavailable."""
+    try:
+        row = await db.fetchrow(PASSED_REPORT_SQL, cycle_id)
+    except asyncpg.UndefinedTableError:
+        return None
+    if row is None:
+        return None
+    if (
+        (
+            row["last_cycle_start_at"] is not None
+            and row["last_cycle_start_at"] != row["start_at"]
+        )
+        or (
+            row["last_cycle_extreme_at"] is not None
+            and row["last_cycle_extreme_at"] != row["extreme_at"]
+        )
+        or (
+            row["last_cycle_end_at"] is not None
+            and row["last_cycle_end_at"] != row["end_at"]
+        )
+    ):
+        return None
+    return {
+        "status": "passed",
+        "markdown": str(row["markdown"] or ""),
+        "report": _decode_json(row["report"]),
+        "writer_model": row["writer_model"],
+        "updated_at": _iso(row["updated_at"]),
+    }
+
+
+@router.get("/{cycle_id}/report")
+async def v3_cycle_report(cycle_id: int, db: DB):
+    payload = await read_v3_cycle_report(db, cycle_id)
+    if payload is None:
+        raise HTTPException(404, "Report not found")
+    return payload
 
 
 @router.get("/{cycle_id}/bars")
