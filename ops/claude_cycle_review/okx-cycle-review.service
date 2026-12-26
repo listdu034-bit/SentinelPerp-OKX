@@ -1,0 +1,29 @@
+[Unit]
+Description=SentinelPerp OKX v3 AI Cycle Review Worker (Host Claude Code Subscription)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/root/ops-tools
+Environment=HOME=/root
+Environment=PATH=/root/.nvm/versions/node/v26.13.0/bin:/root/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=CLAUDE_BIN=/root/.nvm/versions/node/v26.13.0/bin/claude
+Environment=API_CONTAINER=sentinelperp-api-1
+Environment=HELPER=/root/ops-tools/okx_cycle_review_helper.py
+Environment=EXPORT_BATCH=3
+Environment=PARALLEL=2
+Environment=CLAUDE_MODEL=claude-opus-5-5
+Environment=CALL_TIMEOUT=600
+Environment=IDLE_SLEEP=600
+Environment=LIMIT_SLEEP=1800
+Environment=ERROR_SLEEP=60
+ExecStart=/root/ops-tools/okx_cycle_review.sh
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
