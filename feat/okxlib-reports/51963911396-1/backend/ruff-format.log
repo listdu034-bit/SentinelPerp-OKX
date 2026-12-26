@@ -1,0 +1,63 @@
+unformatted: File would be reformatted
+    --> backend/library/okx_report_pack.py:2309:44
+     |
+2308 |             lb_s = (
+     -                 " [liq_lower_bound_strong]"
+     -                 if ph.get("liq_lower_bound_strong")
+     -                 else ""
+2309 +                 " [liq_lower_bound_strong]" if ph.get("liq_lower_bound_strong") else ""
+2310 |             )
+     |
+
+unformatted: File would be reformatted
+    --> backend/library/okx_reports.py:1581:46
+     |
+1580 |                 "## 领队审核修改意见"
+     -                 "（必须逐条落实，但正文与数据缺口不得提及改稿过程）\n"
+     -                 + clean
+1581 +                 "（必须逐条落实，但正文与数据缺口不得提及改稿过程）\n" + clean
+1582 |             )
+1583 |     if prior_faults:
+     -         fault_lines = [
+     -             "## 代码校验未通过的问题（请逐条修正，正文不得提及校验过程）"
+     -         ]
+1584 +         fault_lines = ["## 代码校验未通过的问题（请逐条修正，正文不得提及校验过程）"]
+1585 |         for flt in prior_faults:
+--------------------------------------------------------------------------------
+1962 |                     new_status = (
+     -                         "failed"
+     -                         if next_attempts >= MAX_REPORT_ATTEMPTS
+     -                         else "pending"
+1963 +                         "failed" if next_attempts >= MAX_REPORT_ATTEMPTS else "pending"
+1964 |                     )
+     |
+
+unformatted: File would be reformatted
+   --> ops/claude_cycle_review/okx_report_advisor.py:546:18
+    |
+545 |             err = (sub.stderr or "").strip()[:200]
+    -             _log(
+    -                 f"herdr alt+m attempt={attempt} failed "
+    -                 f"pane={self.args.pane}: {err}"
+    -             )
+546 +             _log(f"herdr alt+m attempt={attempt} failed pane={self.args.pane}: {err}")
+547 |             if attempt < 2 and self.args.submit_delay > 0:
+    |
+
+unformatted: File would be reformatted
+    --> tests/test_okxlib_reports.py:1141:68
+     |
+1140 |     row2_retried = await conn.fetchrow(
+     -         "SELECT status, attempts FROM okxlib.library_cycle_reports "
+     -         "WHERE cycle_id = $1",
+1141 +         "SELECT status, attempts FROM okxlib.library_cycle_reports WHERE cycle_id = $1",
+1142 |         cid2,
+--------------------------------------------------------------------------------
+1264 |     await conn.execute(
+     -         "UPDATE okxlib.library_cycle_reports SET status = 'passed' "
+     -         "WHERE cycle_id = $1",
+1265 +         "UPDATE okxlib.library_cycle_reports SET status = 'passed' WHERE cycle_id = $1",
+1266 |         cid1,
+     |
+
+4 files would be reformatted, 326 files already formatted
