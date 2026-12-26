@@ -1,0 +1,123 @@
+I001 [*] Import block is un-sorted or un-formatted
+  --> backend/library/okx_review.py:37:5
+   |
+36 |   try:
+37 | /     from backend.library.wicks import (
+38 | |         WICK_BODY_RATIO,
+39 | |         eff_high as _wick_eff_high,
+40 | |         eff_low as _wick_eff_low,
+41 | |         is_lower_wick as _wick_is_lower_wick,
+42 | |         is_upper_wick as _wick_is_upper_wick,
+43 | |     )
+   | |_____^
+44 |   except ImportError:  # pragma: no cover - fallback before Branch A merges
+45 |       WICK_BODY_RATIO = 1.05
+   |
+help: Organize imports
+   |
+36 | try:
+   -     from backend.library.wicks import (
+   -         WICK_BODY_RATIO,
+   -         eff_high as _wick_eff_high,
+   -         eff_low as _wick_eff_low,
+   -         is_lower_wick as _wick_is_lower_wick,
+   -         is_upper_wick as _wick_is_upper_wick,
+   -     )
+37 +     from backend.library.wicks import WICK_BODY_RATIO
+38 +     from backend.library.wicks import eff_high as _wick_eff_high
+39 +     from backend.library.wicks import eff_low as _wick_eff_low
+40 +     from backend.library.wicks import is_lower_wick as _wick_is_lower_wick
+41 +     from backend.library.wicks import is_upper_wick as _wick_is_upper_wick
+42 | except ImportError:  # pragma: no cover - fallback before Branch A merges
+   |
+
+E501 Line too long (93 > 88)
+   --> backend/library/okx_review.py:207:53
+    |
+205 |     '5. 插针（一小时内冲高或砸低又马上收回，转折点上标了"插针"）不是行情：'
+206 |     "起涨点和结束点都不能放在插针上，插针后马上收回的涨跌也不算涨幅或跌幅。"
+207 |     "如果程序当前的起涨点、顶点或结束点标了（插针），必须返回 adjust 挪离插针，不能选 keep。"
+    |                                                                                         ^^^^^
+208 |     "如果整段周期就是一次插针或者暴跌后的反弹，判 reject。\n"
+209 |     "6. 起涨点最多比程序的起涨点往前或往后挪 48 小时；暴跌插针之后横盘了好几天才开始涨，"
+    |
+
+E501 Line too long (89 > 88)
+   --> backend/library/okx_review.py:209:51
+    |
+207 |     "如果程序当前的起涨点、顶点或结束点标了（插针），必须返回 adjust 挪离插针，不能选 keep。"
+208 |     "如果整段周期就是一次插针或者暴跌后的反弹，判 reject。\n"
+209 |     "6. 起涨点最多比程序的起涨点往前或往后挪 48 小时；暴跌插针之后横盘了好几天才开始涨，"
+    |                                                                                         ^
+210 |     "起涨点放在横盘结束、开始拉升的位置，不要放在暴跌的最低点。"
+211 |     "结束点最多比程序的结束点往后挪 30 天（且最晚不超过顶点后 30 天）；结束点之后另起的一轮暴跌"
+    |
+
+E501 Line too long (96 > 88)
+   --> backend/library/okx_review.py:211:52
+    |
+209 |     "6. 起涨点最多比程序的起涨点往前或往后挪 48 小时；暴跌插针之后横盘了好几天才开始涨，"
+210 |     "起涨点放在横盘结束、开始拉升的位置，不要放在暴跌的最低点。"
+211 |     "结束点最多比程序的结束点往后挪 30 天（且最晚不超过顶点后 30 天）；结束点之后另起的一轮暴跌"
+    |                                                                                          ^^^^^^^
+212 |     "（比如整个市场一起大跌）不属于这个周期。\n"
+213 |     "7. 如果这段只是一轮大跌途中的反弹（之前刚从更高的位置大跌下来，"
+    |
+
+E501 Line too long (95 > 88)
+    --> backend/library/okx_review.py:1265:81
+     |
+1263 |     cur = (
+1264 |         f"程序当前划分：\n"
+1265 |         f"- 起涨：{_fmt_t(start_at)} {_fmt_p(start_p)}{s_wick} → 最近转折点 {_plabel(s_idx)}\n"
+     |                                                                                         ^^^^^^^
+1266 |         f"- 顶点：{_fmt_t(top_at)} {_fmt_p(top_p)}{t_wick} → 最近转折点 {_plabel(t_idx)}"
+1267 |         f"（涨 {rise_pct:.1f}%，用时 {hours_up:.0f} 小时）\n"
+     |
+
+E501 Line too long (89 > 88)
+    --> backend/library/okx_review.py:1266:81
+     |
+1264 |         f"程序当前划分：\n"
+1265 |         f"- 起涨：{_fmt_t(start_at)} {_fmt_p(start_p)}{s_wick} → 最近转折点 {_plabel(s_idx)}\n"
+1266 |         f"- 顶点：{_fmt_t(top_at)} {_fmt_p(top_p)}{t_wick} → 最近转折点 {_plabel(t_idx)}"
+     |                                                                                         ^
+1267 |         f"（涨 {rise_pct:.1f}%，用时 {hours_up:.0f} 小时）\n"
+1268 |         f"- 结束：{_fmt_t(end_at)} {_fmt_p(low_p)}{e_wick} → 最近转折点 {_plabel(e_idx)}"
+     |
+
+E501 Line too long (89 > 88)
+    --> backend/library/okx_review.py:1268:81
+     |
+1266 |         f"- 顶点：{_fmt_t(top_at)} {_fmt_p(top_p)}{t_wick} → 最近转折点 {_plabel(t_idx)}"
+1267 |         f"（涨 {rise_pct:.1f}%，用时 {hours_up:.0f} 小时）\n"
+1268 |         f"- 结束：{_fmt_t(end_at)} {_fmt_p(low_p)}{e_wick} → 最近转折点 {_plabel(e_idx)}"
+     |                                                                                         ^
+1269 |         f"（跌 {fall_pct:.1f}%，用时 {hours_down:.0f} 小时，"
+1270 |         f"结束原因 {cycle.get('end_reason') or '-'}）"
+     |
+
+E501 Line too long (91 > 88)
+    --> backend/library/okx_review.py:1300:54
+     |
+1298 |             "【用户人工复核提醒（强约束）】",
+1299 |             "用户已明确将本周期标记为「判错了」。请重点核查起涨点、顶点、结束点及"
+1300 |             "周期有效性；除非有非常充分的理由，否则不要简单维持原判（本次不允许返回 keep，"
+     |                                                                                         ^^^
+1301 |             "只能返回 adjust、reject 或 merge_next；且本次允许把起涨点往前或往后最多挪 "
+1302 |             "7 天以修正起涨点划错）。",
+     |
+
+E501 Line too long (109 > 88)
+    --> backend/library/okx_review.py:2779:72
+     |
+2777 |                 final_res, meta = _user_flag_reject(
+2778 |                     meta,
+2779 |                     f"用户标记判错，两次复核未通过校验（{res.validation_error or 'invalid'}），拒绝该周期。",
+     |                                                                                         ^^^^^^^^^^^^^^^^^^^^^
+2780 |                 )
+2781 |             else:
+     |
+
+Found 9 errors.
+[*] 1 fixable with `--fix`.

@@ -1,0 +1,95 @@
+unformatted: File would be reformatted
+    --> backend/library/okx_review.py:54:29
+     |
+53   |
+     -     def _wick_is_lower_wick(
+     -         o: float | None, lo: float | None, c: float | None
+     -     ) -> bool:
+54   +     def _wick_is_lower_wick(o: float | None, lo: float | None, c: float | None) -> bool:
+55   |         o_val = o if _wick_valid(o) else c
+--------------------------------------------------------------------------------
+59   |
+     -     def _wick_is_upper_wick(
+     -         o: float | None, hi: float | None, c: float | None
+     -     ) -> bool:
+60   +     def _wick_is_upper_wick(o: float | None, hi: float | None, c: float | None) -> bool:
+61   |         o_val = o if _wick_valid(o) else c
+--------------------------------------------------------------------------------
+77   |
+78   +
+79   | log = logging.getLogger(__name__)
+--------------------------------------------------------------------------------
+1097 |         return None
+     -     rise_bars = [
+     -         b for b in bars if start_at <= b[0] <= top_at and not _is_wick_bar(b)
+     -     ]
+1098 +     rise_bars = [b for b in bars if start_at <= b[0] <= top_at and not _is_wick_bar(b)]
+1099 |     if not rise_bars:
+--------------------------------------------------------------------------------
+1138 |     has_non_wick_start = any(
+     -         p.kind == "L" and not p.is_wick and lo_bound <= p.time < top_at
+     -         for p in pivots
+1139 +         p.kind == "L" and not p.is_wick and lo_bound <= p.time < top_at for p in pivots
+1140 |     )
+--------------------------------------------------------------------------------
+1144 |     candidates = [
+     -         b
+     -         for b in near_bars
+     -         if lo_bound <= b[0] < top_at and not _is_lower_wick(b)
+1145 +         b for b in near_bars if lo_bound <= b[0] < top_at and not _is_lower_wick(b)
+1146 |     ]
+--------------------------------------------------------------------------------
+1477 |         min_close_in_fall = min(b[4] for b in fall_bars)
+     -         close_rise = (
+     -             (max_close_to_top / start_close - 1.0) if start_close > 0 else 0.0
+     -         )
+1478 +         close_rise = (max_close_to_top / start_close - 1.0) if start_close > 0 else 0.0
+1479 |         if close_rise < MIN_RISE_RATIO:
+--------------------------------------------------------------------------------
+2235 |         new_low_p = (
+     -             float(target["low_price"])
+     -             if target["low_price"] is not None
+     -             else new_top_p
+2236 +             float(target["low_price"]) if target["low_price"] is not None else new_top_p
+2237 |         )
+--------------------------------------------------------------------------------
+2523 |                         if isinstance(raw_state, str)
+     -                         else (
+     -                             dict(raw_state) if isinstance(raw_state, Mapping) else {}
+     -                         )
+2524 +                         else (dict(raw_state) if isinstance(raw_state, Mapping) else {})
+2525 |                     )
+     |
+
+unformatted: File would be reformatted
+   --> tests/test_okxlib_detector.py:478:10
+    |
+477 |         "high=EXCLUDED.high, low=EXCLUDED.low, close=EXCLUDED.close",
+    -         [
+    -             (symbol, b["hour"], b["open"], b["high"], b["low"], b["close"])
+    -             for b in bars
+    -         ],
+478 +         [(symbol, b["hour"], b["open"], b["high"], b["low"], b["close"]) for b in bars],
+479 |     )
+    |
+
+unformatted: File would be reformatted
+    --> tests/test_okxlib_review.py:1020:48
+     |
+1019 |         assert not write_public_re.search(sql), f"{name} writes to public.*"
+     -         assert not unqualified_cycle_re.search(
+     -             sql
+     -         ), f"{name} has unqualified okxlib table"
+     -         assert not unqualified_market_re.search(
+     -             sql
+     -         ), f"{name} has unqualified public market table"
+1020 +         assert not unqualified_cycle_re.search(sql), (
+1021 +             f"{name} has unqualified okxlib table"
+1022 +         )
+1023 +         assert not unqualified_market_re.search(sql), (
+1024 +             f"{name} has unqualified public market table"
+1025 +         )
+1026 |
+     |
+
+3 files would be reformatted, 320 files already formatted
