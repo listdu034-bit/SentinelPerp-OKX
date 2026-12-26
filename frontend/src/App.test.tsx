@@ -326,7 +326,7 @@ it.each(['/rankings', '/screener', '/opportunities', '/opportunity-model', '/sta
 );
 
 it('redirects /movers to /library?tab=open', async () => {
-  featureMock.onGet('/library/cycles/open').reply(200, { cycles: [], total: 0, as_of: '2026-12-17T08:00:00Z' });
+  featureMock.onGet('/library/v3/cycles/open').reply(200, { cycles: [], total: 0, as_of: '2026-12-17T08:00:00Z' });
   const client = renderRoute('/movers');
   try {
     const openTab = await screen.findByRole('tab', { name: '进行中' }, { timeout: 15000 });

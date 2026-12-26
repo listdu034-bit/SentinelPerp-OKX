@@ -145,3 +145,25 @@
   .cycle-rule-layer { padding: 10px; }
   .cycle-rule-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+.cycle-toggle-check { display: inline-flex; align-items: center; gap: 5px; font-size: .78rem; color: var(--sg-text-2); cursor: pointer; white-space: nowrap; }
+.cycle-toggle-check input { margin: 0; accent-color: var(--sg-accent); }
+.cycle-review-cell { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.cycle-review-tag { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--sg-line-2); font-size: .72rem; line-height: 1.35; white-space: nowrap; }
+.cycle-review-tag.is-ok { border-color: rgba(52, 183, 152, 0.45); color: #34b798; background: rgba(52, 183, 152, 0.08); }
+.cycle-review-tag.is-adjusted { border-color: rgba(56, 189, 248, 0.45); color: #7dd3fc; background: rgba(56, 189, 248, 0.08); }
+.cycle-review-tag.is-pending { border-color: var(--sg-line-2); color: var(--sg-text-2); background: var(--sg-surface); }
+.cycle-review-tag.is-flagged { border-color: rgba(245, 158, 11, 0.5); color: #f6c453; background: rgba(245, 158, 11, 0.1); }
+.cycle-review-strip { display: grid; gap: 10px; margin-top: 10px; padding: 10px 12px; min-width: 0; }
+.cycle-review-summary { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; min-width: 0; }
+.cycle-review-meta { display: grid; gap: 4px; min-width: 0; flex: 1 1 240px; }
+.cycle-review-reason { margin: 0; font-size: .82rem; line-height: 1.5; color: var(--sg-text); overflow-wrap: anywhere; }
+.cycle-review-reason.is-muted { color: var(--sg-text-2); }
+.cycle-review-sub { font-size: .74rem; color: var(--sg-text-2); }
+.cycle-feedback-saved { margin: 0; font-size: .76rem; color: #f6c453; overflow-wrap: anywhere; }
+.cycle-feedback-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.cycle-feedback-input { flex: 1 1 240px; min-width: 0; text-align: left; }
+.cycle-chart-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 8px; }
+.cycle-chart-head .cycle-chart-legend { margin-bottom: 0; }
+.cycle-chart-controls { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.cycle-chart-window { font-size: .74rem; color: var(--sg-text-2); font-variant-numeric: tabular-nums; }
+.cycle-tf-tabs button[aria-pressed="true"] { background: var(--sg-text); color: var(--sg-bg); }
