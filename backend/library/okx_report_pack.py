@@ -46,7 +46,6 @@ SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 OKX_LIQ_START = datetime(2026, 11, 5, 0, 0, tzinfo=UTC)
 LIQ_LATE_FIX_UTC = datetime(2026, 12, 6, 0, 0, tzinfo=UTC)
 OKX_LIQ_LATE_CUTOFF = LIQ_LATE_FIX_UTC
-OKX_ACCOUNT_LS_START = datetime(2026, 11, 8, 0, 0, tzinfo=UTC)
 OKX_BOOK_START = datetime(2026, 11, 8, 12, 33, tzinfo=UTC)
 OKX_TOP_POS_LS_1M_START = datetime(2026, 12, 13, 3, 1, tzinfo=UTC)
 OKX_TOP_POS_LS_START = OKX_TOP_POS_LS_1M_START
@@ -132,8 +131,7 @@ WITH agg AS (
               AND funding_rate IS NOT NULL AND abs(funding_rate) < 'Infinity'
         ))[1] AS funding_rate,
         (array_agg(account_ls_ratio ORDER BY time DESC) FILTER (
-            WHERE time >= TIMESTAMPTZ '2026-11-08 00:00:00+00'
-              AND account_ls_status = 'VALID'
+            WHERE account_ls_status = 'VALID'
               AND account_ls_ratio > 0 AND account_ls_ratio < 'Infinity'
         ))[1] AS account_ls,
         (array_agg(top_position_ls_ratio ORDER BY time DESC) FILTER (
@@ -142,8 +140,7 @@ WITH agg AS (
               AND top_position_ls_ratio < 'Infinity'
         ))[1] AS top_position_ls_1m,
         (array_agg(top_account_ls_ratio ORDER BY time DESC) FILTER (
-            WHERE time >= TIMESTAMPTZ '2026-11-08 00:00:00+00'
-              AND top_account_ls_status = 'VALID'
+            WHERE top_account_ls_status = 'VALID'
               AND top_account_ls_ratio > 0
               AND top_account_ls_ratio < 'Infinity'
         ))[1] AS top_account_ls,
@@ -282,7 +279,7 @@ SELECT
     END AS oi_coin,
     coalesce(funding_last, funding_avg) AS funding_rate,
     CASE
-        WHEN hour >= TIMESTAMPTZ '2026-11-08 00:00:00+00'
+        WHEN account_ls_last > 0 AND account_ls_last < 'Infinity'
         THEN account_ls_last
         ELSE NULL
     END AS account_ls,
@@ -297,7 +294,7 @@ SELECT
         ELSE NULL
     END AS top_position_ls_source,
     CASE
-        WHEN hour >= TIMESTAMPTZ '2026-11-08 00:00:00+00'
+        WHEN top_account_ls_last > 0 AND top_account_ls_last < 'Infinity'
         THEN top_account_ls_last
         ELSE NULL
     END AS top_account_ls,
@@ -398,7 +395,6 @@ LEFT JOIN LATERAL (
         (array_agg(fh.account_ls_last ORDER BY fh.hour DESC) FILTER (
             WHERE fh.hour <= r.start_at
               AND fh.hour >= r.start_at - interval '48 hours'
-              AND fh.hour >= TIMESTAMPTZ '2026-11-08 00:00:00+00'
               AND fh.account_ls_last > 0 AND fh.account_ls_last < 'Infinity'
         ))[1] AS acc_start
     FROM public.feature_hourly fh
@@ -413,8 +409,7 @@ LEFT JOIN LATERAL (
               AND fh.close > 0 AND fh.close < 'Infinity'
         ) AS peak_oi_coin,
         min(fh.account_ls_last) FILTER (
-            WHERE fh.hour >= TIMESTAMPTZ '2026-11-08 00:00:00+00'
-              AND fh.account_ls_last > 0 AND fh.account_ls_last < 'Infinity'
+            WHERE fh.account_ls_last > 0 AND fh.account_ls_last < 'Infinity'
         ) AS min_acc,
         min(fh.top_position_ls_last) FILTER (
             WHERE fh.top_position_ls_last > 0 AND fh.top_position_ls_last < 'Infinity'
@@ -545,14 +540,8 @@ def _normalize_hourly_rows(
             vol_usd = raw_vol
             delta_usd = raw_delta
 
-        acc_ls = (
-            _finite_pos(raw.get("account_ls")) if hour >= OKX_ACCOUNT_LS_START else None
-        )
-        tacc = (
-            _finite_pos(raw.get("top_account_ls"))
-            if hour >= OKX_ACCOUNT_LS_START
-            else None
-        )
+        acc_ls = _finite_pos(raw.get("account_ls"))
+        tacc = _finite_pos(raw.get("top_account_ls"))
         tpos_ls = _finite_pos(raw.get("top_position_ls"))
         tpos_src = raw.get("top_position_ls_source")
         if tpos_ls is not None and not tpos_src:
@@ -1413,65 +1402,57 @@ def build_okx_report_pack_from_rows(
     else:
         tpos_source = "mixed"
 
-    trade_window = [
-        r for r in rows if r["trade_minutes"] > 0 and r["volume_usd"] is not None
-    ]
-    liq_window = [r for r in rows if r["liq_minutes"] > 0]
-    book_window = [
-        r
-        for r in rows
-        if r["bid_depth_10bps_usd"] is not None
-        or r["ask_depth_10bps_usd"] is not None
-        or r["obi_10bps"] is not None
-    ]
-    basis_window = [r for r in rows if r["basis_bps"] is not None]
-    acc_window = [r for r in rows if r["account_ls"] is not None]
-    tacc_window = [r for r in rows if r["top_account_ls"] is not None]
-    tpos_window = [r for r in rows if r["top_position_ls"] is not None]
+    def _classify_gap(
+        present_cycle: Sequence[Mapping[str, Any]],
+        name: str,
+    ) -> tuple[str | None, bool, int, str | None]:
+        """Distinguish absent, leading-gap, and material interior gaps (P1-2)."""
+        total_h = len(cycle_rows)
+        if not present_cycle:
+            return f"no_{name}", False, total_h, None
+        first_cycle_h = cycle_rows[0]["hour"]
+        first_present_h = present_cycle[0]["hour"]
+        first_bj = str(present_cycle[0]["bj"])
+        missing_h = max(0, total_h - len(present_cycle))
+        if first_present_h > first_cycle_h:
+            return f"no_{name}_before:{first_bj}", True, missing_h, first_bj
+        is_material = missing_h > 0 and (
+            missing_h >= 3 or (total_h > 0 and missing_h / total_h >= 0.05)
+        )
+        if is_material:
+            return f"partial_{name}:{missing_h}h", True, missing_h, first_bj
+        return None, False, missing_h, first_bj
 
-    trade_partial = bool(trade_present) and len(trade_present) < len(cycle_rows)
-    liq_partial = bool(liq_present) and (
-        len(liq_present) < len(cycle_rows) or len(liq_window) < len(rows)
+    trade_tag, trade_partial, trade_missing_h, trade_first_bj = _classify_gap(
+        trade_present, "trade"
     )
-    book_partial = bool(book_present) and (
-        len(book_present) < len(cycle_rows) or len(book_window) < len(rows)
+    liq_tag, liq_partial, liq_missing_h, liq_first_bj = _classify_gap(
+        liq_present, "liq"
     )
-    basis_partial = bool(basis_present) and len(basis_present) < len(cycle_rows)
-    acc_partial = bool(acc_present) and len(acc_present) < len(cycle_rows)
-    tacc_partial = bool(tacc_present) and len(tacc_present) < len(cycle_rows)
-    tpos_partial = bool(tpos_present) and len(tpos_present) < len(cycle_rows)
+    book_tag, book_partial, book_missing_h, book_first_bj = _classify_gap(
+        book_present, "book"
+    )
+    basis_tag, basis_partial, basis_missing_h, basis_first_bj = _classify_gap(
+        basis_present, "basis"
+    )
+    acc_tag, acc_partial, acc_missing_h, acc_first_bj = _classify_gap(
+        acc_present, "account_ls"
+    )
+    tpos_tag, tpos_partial, tpos_missing_h, tpos_first_bj = _classify_gap(
+        tpos_present, "top_position_ls"
+    )
+    tacc_tag, tacc_partial, tacc_missing_h, _ = _classify_gap(tacc_present, "tacc")
     liq_strong_lb = any(bool(r.get("liq_before_1206")) for r in liq_present)
 
     data_quality: list[str] = ["full_1m" if has_1m else "hourly_only"]
-    if not trade_present:
-        data_quality.append("no_trade")
-    elif trade_partial and trade_window:
-        data_quality.append(f"no_trade_before:{trade_window[0]['bj']}")
-    if not liq_present:
-        data_quality.append("no_liq")
-    else:
-        if liq_partial and liq_window:
-            data_quality.append(f"no_liq_before:{liq_window[0]['bj']}")
-        if liq_strong_lb:
-            data_quality.append("liq_lower_bound_strong")
-    if not book_present:
-        data_quality.append("no_book")
-    elif book_partial and book_window:
-        data_quality.append(f"no_book_before:{book_window[0]['bj']}")
-    if not basis_present:
-        data_quality.append("no_basis")
-    elif basis_partial and basis_window:
-        data_quality.append(f"no_basis_before:{basis_window[0]['bj']}")
-    if not acc_present:
-        data_quality.append("no_account_ls")
-    elif acc_partial and acc_window:
-        data_quality.append(f"no_account_ls_before:{acc_window[0]['bj']}")
-    if not tpos_present:
-        data_quality.append("no_top_position_ls")
-    elif tpos_partial and tpos_window:
-        data_quality.append(f"no_top_position_ls_before:{tpos_window[0]['bj']}")
-    if not tacc_present:
-        data_quality.append("no_tacc")
+    for tag in (trade_tag, liq_tag):
+        if tag:
+            data_quality.append(tag)
+    if liq_present and liq_strong_lb:
+        data_quality.append("liq_lower_bound_strong")
+    for tag in (book_tag, basis_tag, acc_tag, tpos_tag, tacc_tag):
+        if tag:
+            data_quality.append(tag)
 
     pre_rows = [r for r in rows if r["hour"] < start_at]
     pre_ref = pre_rows[-1] if pre_rows else (rows[0] if rows else None)
@@ -1911,32 +1892,38 @@ def build_okx_report_pack_from_rows(
             "has_1m": has_1m,
             "has_trade": bool(trade_present),
             "trade_partial": trade_partial,
-            "trade_first_at_bj": trade_window[0]["bj"] if trade_window else None,
+            "trade_missing_hours": trade_missing_h,
+            "trade_first_at_bj": trade_first_bj,
             "has_liq": bool(liq_present),
-            "liq_first_at_bj": liq_window[0]["bj"] if liq_window else None,
+            "liq_first_at_bj": liq_first_bj,
             "liq_partial": liq_partial,
+            "liq_missing_hours": liq_missing_h,
             "liq_lower_bound_strong": liq_strong_lb,
             "liq_start_utc": OKX_LIQ_START.isoformat(),
             "liq_late_fix_utc": LIQ_LATE_FIX_UTC.isoformat(),
             "has_book": bool(book_present),
-            "book_first_at_bj": book_window[0]["bj"] if book_window else None,
+            "book_first_at_bj": book_first_bj,
             "book_partial": book_partial,
+            "book_missing_hours": book_missing_h,
             "book_start_utc": OKX_BOOK_START.isoformat(),
             "has_low_base_book": has_low_base_book,
             "has_basis": bool(basis_present),
             "basis_partial": basis_partial,
+            "basis_missing_hours": basis_missing_h,
+            "basis_first_at_bj": basis_first_bj,
             "has_account_ls": bool(acc_present),
-            "account_ls_first_at_bj": acc_window[0]["bj"] if acc_window else None,
+            "account_ls_first_at_bj": acc_first_bj,
             "account_ls_partial": acc_partial,
+            "account_ls_missing_hours": acc_missing_h,
             "has_top_position_ls": bool(tpos_present),
             "top_position_ls_source": tpos_source,
-            "top_position_ls_first_at_bj": tpos_window[0]["bj"]
-            if tpos_window
-            else None,
+            "top_position_ls_first_at_bj": tpos_first_bj,
             "top_position_ls_partial": tpos_partial,
+            "top_position_ls_missing_hours": tpos_missing_h,
             "top_position_ls_1m_start_utc": OKX_TOP_POS_LS_1M_START.isoformat(),
             "has_top_account_ls": bool(tacc_present),
             "top_account_ls_partial": tacc_partial,
+            "top_account_ls_missing_hours": tacc_missing_h,
         },
         "facts": list(PACK_FACTS),
         "aggregates": {
@@ -1969,13 +1956,19 @@ def build_okx_report_pack_from_rows(
     }
 
 
+async def fetch_library_cohort_metrics(conn: Any) -> list[dict[str, Any]]:
+    """Fetch reviewed OKX v3 cohort metrics once per batch (P1-3)."""
+    return [dict(r) for r in await conn.fetch(LIBRARY_COHORT_METRICS_SQL)]
+
+
 async def build_okx_report_pack(
     conn: Any,
     cycle: Mapping[str, Any],
     *,
+    library_cohort: Sequence[Mapping[str, Any]] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Query public.market_features_1m (+ hourly seed & okxlib cohort) and build."""
+    """Query public.market_features_1m (+ per-hour hourly fallback & cohort)."""
     as_of = _as_utc(now) if now is not None else datetime.now(UTC)
     symbol = str(cycle["symbol"])
     start_at = _as_utc(cycle["start_at"])
@@ -1988,15 +1981,30 @@ async def build_okx_report_pack(
         else as_of
     )
     win_end = win_end_raw.replace(minute=0, second=0, microsecond=0) + HOUR
+    expected_hours = max(1, int((win_end - win_start).total_seconds() // 3600))
 
-    rows_1m = await conn.fetch(HOURLY_1M_AGG_SQL, symbol, win_start, win_end)
-    if rows_1m:
-        raw_rows = [dict(r) for r in rows_1m]
+    rows_1m = [
+        dict(r) for r in await conn.fetch(HOURLY_1M_AGG_SQL, symbol, win_start, win_end)
+    ]
+    if not rows_1m:
+        raw_rows = [
+            dict(r)
+            for r in await conn.fetch(HOURLY_FALLBACK_SQL, symbol, win_start, win_end)
+        ]
+        has_1m = False
+    elif len(rows_1m) < expected_hours:
+        # Per-hour fallback fill when 1m retention trims older hours (Nit 4)
+        by_hour = {_as_utc(r["hour"]): r for r in rows_1m}
+        rows_fh = await conn.fetch(HOURLY_FALLBACK_SQL, symbol, win_start, win_end)
+        for r in rows_fh:
+            h = _as_utc(r["hour"])
+            if h not in by_hour:
+                by_hour[h] = dict(r)
+        raw_rows = [by_hour[h] for h in sorted(by_hour)]
         has_1m = True
     else:
-        rows_fh = await conn.fetch(HOURLY_FALLBACK_SQL, symbol, win_start, win_end)
-        raw_rows = [dict(r) for r in rows_fh]
-        has_1m = False
+        raw_rows = rows_1m
+        has_1m = True
 
     prior_vols = [
         float(r["volume_usd"])
@@ -2007,7 +2015,11 @@ async def build_okx_report_pack(
             start_at,
         )
     ]
-    cohort_rows = [dict(r) for r in await conn.fetch(LIBRARY_COHORT_METRICS_SQL)]
+    cohort_rows = (
+        list(library_cohort)
+        if library_cohort is not None
+        else await fetch_library_cohort_metrics(conn)
+    )
 
     return build_okx_report_pack_from_rows(
         cycle,
@@ -2103,46 +2115,57 @@ def format_pack_for_prompt(pack: Mapping[str, Any]) -> str:
         f"data_quality={','.join(pack['data_quality'])}"
     )
 
+    dq = set(pack.get("data_quality") or ())
+
+    def _gap_desc(name: str, label: str) -> str | None:
+        if f"no_{name}" in dq:
+            return f"无{label}"
+        for tag in dq:
+            if tag.startswith(f"no_{name}_before:"):
+                when = tag.split(":", 1)[1]
+                return f"{when} 前无{label}"
+            if tag.startswith(f"partial_{name}:"):
+                hrs = tag.split(":", 1)[1]
+                return f"部分时段缺失{label}（缺 {hrs}）"
+        return None
+
     gap_parts: list[str] = []
     if not gaps.get("has_1m"):
         gap_parts.append("仅小时线数据（无 1 分钟特征）")
-    if not gaps.get("has_trade"):
-        gap_parts.append("无主动买卖/成交额数据")
-    elif gaps.get("trade_partial"):
-        gap_parts.append("部分时段无主动买卖/成交额数据")
-    if not gaps.get("has_liq"):
-        gap_parts.append("无爆仓数据")
-    else:
-        if gaps.get("liq_partial"):
-            gap_parts.append(f"{gaps['liq_first_at_bj']} 前无爆仓数据")
-        if gaps.get("liq_lower_bound_strong"):
-            gap_parts.append(
-                "2026-12-06 00:00 UTC 前约 11% 爆仓延迟到达"
-                "（liq_lower_bound_strong 强下限）"
-            )
-    if not gaps.get("has_book"):
-        gap_parts.append("无盘口深度与 OBI 数据（2026-11-08 12:33 UTC 前未采集）")
-    elif gaps.get("book_partial"):
-        gap_parts.append(f"{gaps['book_first_at_bj']} 前无盘口深度数据")
+    for name, label in (
+        ("trade", "主动买卖/成交额数据"),
+        ("liq", "爆仓数据"),
+    ):
+        desc = _gap_desc(name, label)
+        if desc:
+            gap_parts.append(desc)
+    if gaps.get("liq_lower_bound_strong"):
+        gap_parts.append(
+            "2026-12-06 00:00 UTC 前约 11% 爆仓延迟到达"
+            "（liq_lower_bound_strong 强下限）"
+        )
+    book_desc = _gap_desc("book", "盘口深度与 OBI 数据")
+    if book_desc:
+        gap_parts.append(book_desc)
     if gaps.get("has_low_base_book"):
         gap_parts.append("部分阶段盘口基数 < $1,000（LOW_BASE，深度变化%无意义）")
-    if not gaps.get("has_basis"):
-        gap_parts.append("无基差数据")
-    elif gaps.get("basis_partial"):
-        gap_parts.append("部分时段无基差数据")
-    if not gaps.get("has_account_ls"):
-        gap_parts.append("无全部账户多空比（account_ls）")
-    elif gaps.get("account_ls_partial"):
-        gap_parts.append(f"{gaps['account_ls_first_at_bj']} 前无全部账户多空比")
+    for name, label in (
+        ("basis", "基差数据"),
+        ("account_ls", "全部账户多空比（account_ls）"),
+        ("top_position_ls", "大户持仓比（top_position_ls）"),
+    ):
+        desc = _gap_desc(name, label)
+        if desc:
+            gap_parts.append(desc)
     tpos_src = gaps.get("top_position_ls_source", "missing")
-    if not gaps.get("has_top_position_ls"):
-        gap_parts.append("无大户持仓比（top_position_ls）")
-    elif tpos_src == "hourly_seed":
-        gap_parts.append("大户持仓比来自小时级历史补种（hourly_seed）")
-    elif tpos_src == "mixed":
-        gap_parts.append("大户持仓比前段为小时级补种、12-13 后为 1 分钟实时")
-    if not gaps.get("has_top_account_ls"):
-        gap_parts.append("无大户账户人数多空比（top_account_ls）")
+    if gaps.get("has_top_position_ls"):
+        if tpos_src == "hourly_seed":
+            gap_parts.append("大户持仓比来自小时级历史补种（hourly_seed）")
+        elif tpos_src == "mixed":
+            gap_parts.append("大户持仓比前段为小时级补种、12-13 后为 1 分钟实时")
+    tacc_desc = _gap_desc("tacc", "大户账户人数多空比（top_account_ls）")
+    if tacc_desc:
+        gap_parts.append(tacc_desc)
     gap_parts.append("无现货数据和新闻")
 
     if win.get("cycle_high_exceeds_top"):
