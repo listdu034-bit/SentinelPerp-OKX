@@ -360,3 +360,205 @@ export interface CycleMatch {
 }
 
 export const riseBucketLabels = { '<50': '<50%', '50–100': '50–100%', '>=100': '≥100%' } as const;
+export const riseBucketOrder = ['<50', '50–100', '>=100'] as const;
+export const cycleTypeOrder: CycleType[] = ['squeeze', 'new_money', 'other'];
+
+export type V3ReviewVerdict = 'keep' | 'adjust' | 'merge_next' | 'reject' | 'invalid' | 'error' | null;
+export type V3BarTf = '1m' | '15m' | '1h' | '1d';
+
+export interface V3Cycle {
+  id: number;
+  symbol: string;
+  kind: 'fast' | 'multi';
+  status: 'complete' | 'open' | 'abandoned' | 'rejected' | 'superseded';
+  start_at: string;
+  start_price: number | null;
+  trigger_at: string;
+  top_at: string;
+  top_price: number | null;
+  low_at: string | null;
+  low_price: number | null;
+  end_at: string | null;
+  end_reason: 'round_trip' | 'settled' | 'stale' | 'unverified' | null;
+  rise_pct: number | null;
+  fall_pct: number | null;
+  hours_up: number | null;
+  hours_down: number | null;
+  type: CycleType;
+  review_verdict: V3ReviewVerdict;
+  review_error: string | null;
+  review_reason: string | null;
+  review_model: string | null;
+  reviewed_at: string | null;
+  user_flagged: boolean;
+  user_feedback_note: string | null;
+  window_start: string | null;
+  window_end: string | null;
+}
+
+export interface V3CycleListResponse {
+  cycles: V3Cycle[];
+  limit: number;
+  offset: number;
+  total: number;
+}
+
+export interface V3CycleStats {
+  total: number;
+  median_rise_pct: number | null;
+  median_fall_pct: number | null;
+  median_hours_up: number | null;
+  median_hours_down: number | null;
+  round_trip_pct: number | null;
+  by_rise: Record<string, number>;
+  by_type: Record<string, number>;
+  open: number;
+  rejected: number;
+  pending_review: number;
+  as_of: string;
+}
+
+export interface V3OpenCycle {
+  id: number;
+  symbol: string;
+  kind: 'fast' | 'multi';
+  status: 'open';
+  start_at: string;
+  start_price: number | null;
+  trigger_at: string;
+  top_at: string;
+  top_price: number | null;
+  low_at: string | null;
+  low_price: number | null;
+  rise_pct: number | null;
+  fall_pct: number | null;
+  hours_up: number | null;
+  hours_down: number | null;
+  evaluated_at: string | null;
+  prior_high_close: number | null;
+  breakout_at: string | null;
+  latest_hour: string | null;
+  latest_close: number | null;
+  drawdown_from_top_pct: number | null;
+  hours_since_start: number | null;
+  hours_since_top: number | null;
+}
+
+export interface V3OpenCyclesResponse {
+  cycles: V3OpenCycle[];
+  total: number;
+  as_of: string;
+}
+
+export interface V3Hour {
+  hour: string;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  close: number | null;
+  volume_usd: number | null;
+  oi_usd: number | null;
+  oi_coin?: number | null;
+  funding_bps: number | null;
+  basis_bps?: number | null;
+  obi?: number | null;
+  account_ls: number | null;
+  top_account_ls?: number | null;
+  top_position_ls: number | null;
+  long_liq_usd: number | null;
+  short_liq_usd: number | null;
+}
+
+export interface V3CycleDetail extends V3Cycle {
+  evaluated_at: string | null;
+  prior_high_close: number | null;
+  breakout_at: string | null;
+  segments: Record<Phase, [string, string]>;
+  profile: Record<Phase, Record<string, number | null>> | null;
+  hourly: V3Hour[];
+}
+
+export interface V3CycleBarsColumns {
+  t: number[];
+  o: (number | null)[];
+  h: (number | null)[];
+  l: (number | null)[];
+  c: (number | null)[];
+  volume_usd: (number | null)[];
+  oi_usd: (number | null)[];
+  funding_bps: (number | null)[];
+  account_ls: (number | null)[];
+  top_position_ls: (number | null)[];
+  long_liq_usd: (number | null)[];
+  short_liq_usd: (number | null)[];
+  buy_volume_usd?: (number | null)[];
+  sell_volume_usd?: (number | null)[];
+  is_final?: boolean[];
+}
+
+export interface V3CycleBarsResponse {
+  cycle_id: number;
+  symbol: string;
+  status: 'complete' | 'open';
+  tf: V3BarTf;
+  window_start: string;
+  window_end: string;
+  data_days: number;
+  marks: {
+    start_at: string | null;
+    top_at: string | null;
+    low_at: string | null;
+  };
+  count: number;
+  bars: V3CycleBarsColumns;
+}
+
+export interface V3FeedbackResponse {
+  id: number;
+  cycle_id: number;
+  user_flagged: boolean;
+  note: string | null;
+  updated: boolean;
+}
+
+export function normalizeV3SymbolQuery(raw: string): string | undefined {
+  const trimmed = raw.trim().toUpperCase().slice(0, 100);
+  if (!trimmed) return undefined;
+  return trimmed.includes('-') ? trimmed : `${trimmed}-USDT-SWAP`;
+}
+
+export function reviewStateMeta(verdict: V3ReviewVerdict): {
+  label: string;
+  tone: 'ok' | 'adjusted' | 'pending';
+} {
+  if (verdict === 'adjust') return { label: '已审核·已调整', tone: 'adjusted' };
+  if (verdict === 'merge_next') return { label: '已审核·已合并', tone: 'adjusted' };
+  if (verdict === 'keep') return { label: '已审核', tone: 'ok' };
+  return { label: '待审核', tone: 'pending' };
+}
+
+export function v3BarsToSeries(payload: V3CycleBarsResponse | undefined): V3Hour[] {
+  if (!payload || !payload.bars?.t?.length) return [];
+  const { bars } = payload;
+  return bars.t.map((epochSec, i) => ({
+    hour: new Date(epochSec * 1000).toISOString(),
+    open: bars.o[i] ?? null,
+    high: bars.h[i] ?? null,
+    low: bars.l[i] ?? null,
+    close: bars.c[i] ?? null,
+    volume_usd: bars.volume_usd[i] ?? null,
+    oi_usd: bars.oi_usd[i] ?? null,
+    funding_bps: bars.funding_bps[i] ?? null,
+    account_ls: bars.account_ls[i] ?? null,
+    top_position_ls: bars.top_position_ls[i] ?? null,
+    long_liq_usd: bars.long_liq_usd[i] ?? null,
+    short_liq_usd: bars.short_liq_usd[i] ?? null,
+  }));
+}
+
+export function openRiseNowPct(row: V3OpenCycle): number | null {
+  if (row.start_price && row.start_price > 0 && row.latest_close && row.latest_close > 0) {
+    return (row.latest_close / row.start_price - 1) * 100;
+  }
+  return row.rise_pct;
+}

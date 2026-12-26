@@ -7,7 +7,18 @@ import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { cycleHistoryFixture, phaseHistoryFixture } from '../frontend/e2e/fixtures/phase.mjs';
 import { caseSignalsSummaryFixture, deskBtwOpenCycle, deskChartFixture, deskFixture, deskLiveAutoFixture, deskLiveFixture, deskMemeOpenCycle, deskTime, paperShortSummaryFixture, pickSlotsFixture } from '../frontend/e2e/fixtures/desk.mjs';
-import { directionalCycles, directionalDetail, directionalOpenCycles, directionalRules, directionalStats } from '../frontend/e2e/fixtures/directional-cycles.mjs';
+import {
+  directionalCycles,
+  directionalDetail,
+  directionalOpenCycles,
+  directionalRules,
+  directionalStats,
+  directionalV3Bars,
+  directionalV3Cycles,
+  directionalV3Detail,
+  directionalV3OpenCycles,
+  directionalV3Stats,
+} from '../frontend/e2e/fixtures/directional-cycles.mjs';
 
 if (process.env.GITHUB_ACTIONS !== 'true') throw new Error('GitHub Actions only');
 const output = process.env.CI_ARTIFACTS;
@@ -370,6 +381,31 @@ try {
           });
         }
         if (path === '/api/library/cycles/1') return reply(directionalDetail);
+        if (path === '/api/library/v3/cycles/stats') return reply(directionalV3Stats);
+        if (path === '/api/library/v3/cycles/open') {
+          const symFilter = (url.searchParams.get('symbol') || '').trim().toUpperCase();
+          const filtered = symFilter
+            ? directionalV3OpenCycles.cycles.filter(item => item.symbol.toUpperCase() === symFilter)
+            : directionalV3OpenCycles.cycles;
+          return reply({ cycles: filtered, total: filtered.length, as_of: directionalV3OpenCycles.as_of });
+        }
+        if (path === '/api/library/v3/cycles') {
+          const symFilter = (url.searchParams.get('symbol') || '').trim().toUpperCase();
+          const typeFilter = url.searchParams.get('type');
+          const filtered = directionalV3Cycles.filter(item =>
+            (!symFilter || item.symbol.toUpperCase() === symFilter)
+            && (!typeFilter || item.type === typeFilter)
+          );
+          return reply({ cycles: filtered, limit: 50, offset: 0, total: filtered.length });
+        }
+        if (path === '/api/library/v3/cycles/1/bars') {
+          const tf = url.searchParams.get('tf') || '1h';
+          return reply({ ...directionalV3Bars, tf });
+        }
+        if (path === '/api/library/v3/cycles/1/feedback' && request.method() === 'POST') {
+          return reply({ id: 1, cycle_id: 1, user_flagged: true, note: null, updated: false });
+        }
+        if (path === '/api/library/v3/cycles/1') return reply(directionalV3Detail);
         if (path === '/api/analysis') return reply([]);
         if (path === '/api/settings/ai-config/status') return reply({configured:true,ai_enabled:true,provider:'deepseek',model:'deepseek-v4-pro',base_url:'https://api.deepseek.com/v1',masked_api_key:'••••demo',embeddings_enabled:false});
         if (path === '/api/settings/jev-config/status') return reply({configured:true,masked_api_key:'••••jev1',base_url:'https://api.typesafe.ai/v1/systemone',model:'jev-latest'});
@@ -1408,7 +1444,7 @@ try {
           await page.goto(origin + path, { waitUntil: 'domcontentloaded' });
           await page.locator(ready).first().waitFor();
           await paint(page);
-          if (scenario === 'list' && await page.locator(ready).count() !== directionalCycles.length) {
+          if (scenario === 'list' && await page.locator(ready).count() !== directionalV3Cycles.length) {
             throw new Error('Unexpected directional cycle count');
           }
           if (scenario === 'list') {
@@ -1418,8 +1454,8 @@ try {
             const byRise = await riseTable.boundingBox();
             const byType = await typeTable.boundingBox();
             for (const [table, phoneLabels] of [
-              [riseTable, ['涨幅', '个数', '跌幅', '用时']],
-              [typeTable, ['类型', '个数', '涨幅', '跌幅', '用时', '跌回']],
+              [riseTable, ['涨幅', '个数', '占比']],
+              [typeTable, ['类型', '个数', '占比']],
             ]) {
               const caption = await table.locator('caption').boundingBox();
               const header = await table.locator('thead').boundingBox();
@@ -1427,7 +1463,7 @@ try {
               if (width === 390) {
                 const headers = await table.locator('thead th').allInnerTexts();
                 if (headers.map(text => text.trim()).join('/') !== phoneLabels.join('/')) {
-                  throw new Error('Cycle statistics should use abbreviated phone headers');
+                  throw new Error('Cycle statistics should use expected phone headers');
                 }
                 const fits = await table.evaluate(element => element.parentElement.scrollWidth <= element.parentElement.clientWidth
                   && [...element.querySelectorAll('th, td')].every(cell => getComputedStyle(cell).whiteSpace === 'nowrap'));
@@ -1443,23 +1479,21 @@ try {
             if (!await page.locator(ready).first().getByText('轧空型', { exact: true }).getAttribute('title')) {
               throw new Error('Cycle type rule is missing');
             }
-            await page.locator(ready).first().getByText('F2 阶梯阴跌', { exact: true }).waitFor();
-            await page.locator(ready).nth(2).getByText('仅价格', { exact: true }).waitFor();
+            await page.locator(ready).first().getByText('已审核·已调整', { exact: true }).waitFor();
+            await page.locator(ready).nth(1).getByText('已标判错', { exact: true }).waitFor();
           }
           if (scenario === 'list' && width === 390) {
             const card = page.locator(ready).first();
             await card.getByText('BICO', { exact: true }).waitFor();
-            if ((await card.boundingBox()).height > 85) throw new Error('Directional cycle phone card is too tall');
+            if ((await card.boundingBox()).height > 95) throw new Error('Directional cycle phone card is too tall');
           }
           if (scenario === 'detail') {
             await page.locator('.cycle-document-title').getByText('轧空型', { exact: true }).waitFor();
-            const strip = page.locator('.cycle-stf-strip');
-            await strip.getByText('S1 慢逼空', { exact: true }).waitFor();
-            await strip.getByText('实时', { exact: true }).waitFor();
-            await strip.getByText('T1 爆空尖顶', { exact: true }).waitFor();
-            await strip.getByText('事后', { exact: true }).waitFor();
-            await strip.getByText('F2 阶梯阴跌', { exact: true }).waitFor();
-            await strip.getByText('反抽 ≥8%', { exact: true }).waitFor();
+            await page.locator('.cycle-document-title').getByText('已审核·已调整', { exact: true }).waitFor();
+            await page.getByRole('button', { name: '判错了' }).waitFor();
+            if (await page.getByRole('heading', { name: 'AI 分析' }).count() !== 0) {
+              throw new Error('Legacy AI analysis section must stay hidden on v3 detail');
+            }
             const price = page.locator('.cycle-chart-price .cycle-chart-plot');
             const volume = page.locator('.cycle-chart-plot').nth(1);
             if ((await price.boundingBox()).height <= 2 * (await volume.boundingBox()).height) {
@@ -1468,7 +1502,6 @@ try {
             await price.getByText('见顶', { exact: true }).waitFor();
             const phaseTable = page.getByRole('table', { name: '阶段数据' });
             if (await phaseTable.locator('tbody tr').count() !== 5) throw new Error('Expected five phase rows');
-            await page.getByRole('heading', { name: 'AI 分析' }).waitFor();
             const plot = page.locator(ready).first();
             await plot.hover({ position: { x: Math.floor((await plot.boundingBox()).width * .65), y: 24 } });
             await page.getByRole('tooltip').getByText('大户持仓比').waitFor();
@@ -1510,18 +1543,16 @@ try {
         const openReady = width === 390 ? '.cycle-open-card' : '.cycle-table-wrap tbody tr';
         await page.locator(openReady).first().waitFor();
         await paint(page);
-        if (await page.locator(openReady).count() !== directionalOpenCycles.cycles.length) {
+        if (await page.locator(openReady).count() !== directionalV3OpenCycles.cycles.length) {
           throw new Error('Unexpected open directional cycle count');
         }
         const firstOpen = page.locator(openReady).first();
-        await firstOpen.getByText('S1 慢逼空', { exact: true }).waitFor();
-        await firstOpen.getByText('T3 平台破位', { exact: true }).waitFor();
-        await firstOpen.getByText('见顶观察', { exact: true }).waitFor();
+        await firstOpen.getByText('BLUR', { exact: true }).waitFor();
         const openHref = width === 390
           ? await firstOpen.getAttribute('href')
           : await firstOpen.getByRole('link', { name: 'BLUR' }).getAttribute('href');
-        if (openHref !== '/markets/BLUR-USDT-SWAP') {
-          throw new Error(`Expected open cycle link to /markets/BLUR-USDT-SWAP, got ${openHref}`);
+        if (openHref !== '/library/cycles/301') {
+          throw new Error(`Expected open cycle link to /library/cycles/301, got ${openHref}`);
         }
         if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) {
           throw new Error('Open cycles tab horizontal overflow');
@@ -1534,18 +1565,10 @@ try {
         await page.goto(origin + '/library?tab=rules', { waitUntil: 'domcontentloaded' });
         await page.locator('.cycle-rule-card').first().waitFor();
         await paint(page);
-        await page.getByText('规则均处于前瞻验证期，模拟自动下单已关闭', { exact: true }).waitFor();
-        await page.getByRole('heading', { name: '涨法 · S1–S5' }).waitFor();
-        await page.getByRole('heading', { name: '见顶 · T1–T5' }).waitFor();
-        await page.getByRole('heading', { name: '下跌 · F1–F5' }).waitFor();
-        if (await page.locator('.cycle-rule-card').count() !== 15) {
-          throw new Error('Expected 15 rule cards on /library?tab=rules');
-        }
-        await page.locator('.cycle-rule-card').first().getByText('事后归类 · 仅看结构，非下单依据', { exact: true }).waitFor();
-        await page.locator('.cycle-rule-card').first().getByText('前瞻实测 · 2026-12-16 起', { exact: true }).waitFor();
-        const s1Link = await page.locator('.cycle-rule-card').first().locator('a.cycle-rule-filter-link').getAttribute('href');
-        if (s1Link !== '/library?rise_type=s1_slow') {
-          throw new Error(`Expected S1 rule link to /library?rise_type=s1_slow, got ${s1Link}`);
+        await page.getByText('OKX v3 特征库口径（okxlib 独立库）', { exact: true }).waitFor();
+        await page.getByRole('heading', { name: 'v3 周期检测与 AI 审核规则' }).waitFor();
+        if (await page.locator('.cycle-rule-card').count() !== 8) {
+          throw new Error('Expected 8 static v3 rule cards on /library?tab=rules');
         }
         if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) {
           throw new Error('Rules tab horizontal overflow');

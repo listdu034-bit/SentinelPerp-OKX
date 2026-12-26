@@ -3,63 +3,93 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import MockAdapter from 'axios-mock-adapter';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it } from 'vitest';
 import { LegacyCaseRedirect } from '../App';
 import { m2Http } from '../m2';
 import {
   phases,
-  riseTypeLabels,
-  topTypeLabels,
-  type Cycle,
-  type CycleDetail,
-  type CycleStats,
-  type LibraryRulesResponse,
-  type OpenCycle,
+  type V3Cycle,
+  type V3CycleBarsResponse,
+  type V3CycleDetail,
+  type V3CycleStats,
+  type V3OpenCycle,
 } from '../signal/directionalCycles';
 import DirectionalCycles from './DirectionalCycles';
 import DirectionalCycleDetail from './DirectionalCycleDetail';
 
-const cycle: Cycle = {
-  id: 1, symbol: 'BICO-USDT-SWAP', status: 'complete', type: 'squeeze',
-  start_at: '2026-12-04T00:00:00Z', top_at: '2026-12-05T00:00:00Z',
-  low_at: '2026-12-13T00:00:00Z', rise_pct: 116, fall_pct: 60,
-  hours_up: 24, hours_down: 192, analysis_status: 'completed',
-  fall_type: 'f2_stairstep', fall_type_basis: 'full',
-  rise_type: 's1_slow', top_type: 't1_blowoff', top_clear_reason: 'cycle_end',
-  fall_metrics: {
-    bounces_ge8: 2, squeeze_bounces: 0, max_bounce_pct: 14.6,
-    leg1_depth_pct: 31.2, leg1_hours: 18, fall_funding_bps: -0.9,
-    oi_chg_pct: -42.5, short_carry_pct: -0.16,
-  },
+const cycle: V3Cycle = {
+  id: 101,
+  symbol: 'BICO-USDT-SWAP',
+  kind: 'multi',
+  status: 'complete',
+  type: 'squeeze',
+  start_at: '2026-12-04T00:00:00Z',
+  start_price: 0.1,
+  trigger_at: '2026-12-04T06:00:00Z',
+  top_at: '2026-12-05T00:00:00Z',
+  top_price: 0.216,
+  low_at: '2026-12-13T00:00:00Z',
+  low_price: 0.0864,
+  end_at: '2026-12-13T00:00:00Z',
+  end_reason: 'round_trip',
+  rise_pct: 116,
+  fall_pct: 60,
+  hours_up: 24,
+  hours_down: 192,
+  review_verdict: 'adjust',
+  review_error: 'start',
+  review_reason: '起涨点前移 6 小时至真实放量启动位。',
+  review_model: 'claude-opus-5-5',
+  reviewed_at: '2026-12-16T08:00:00Z',
+  user_flagged: false,
+  user_feedback_note: null,
+  window_start: '2026-12-04T00:00:00Z',
+  window_end: '2026-12-13T00:00:00Z',
 };
-const priceOnlyCycle: Cycle = {
+
+const pendingCycle: V3Cycle = {
   ...cycle,
-  id: 2,
+  id: 102,
   symbol: 'SOL-USDT-SWAP',
-  fall_type: 'f1_waterfall',
-  fall_type_basis: 'price_only',
-  rise_type: null,
-  top_type: null,
-  top_clear_reason: null,
+  type: 'new_money',
+  rise_pct: 74,
+  fall_pct: 42,
+  review_verdict: null,
+  review_error: null,
+  review_reason: null,
+  review_model: null,
+  reviewed_at: null,
+  user_flagged: true,
+  user_feedback_note: '顶点偏早',
 };
-const stats: CycleStats = {
-  total: 5, median_rise_pct: 92, median_fall_pct: 47,
-  median_hours_up: 31, median_hours_down: 52, round_trip_pct: 40,
-  by_rise: [{ bucket: '50–100', count: 2, median_fall_pct: 55, median_hours_down: 52 }],
-  by_type: [{ type: 'squeeze', count: 3, median_rise_pct: 92,
-    median_fall_pct: 47, median_hours_down: 52, round_trip_pct: 33.3 }],
-  open: { total: 4, topped_over_72h: 2 }, stale: 1,
-  as_of: '2026-12-13T00:00:00Z',
+
+const stats: V3CycleStats = {
+  total: 12,
+  median_rise_pct: 92,
+  median_fall_pct: 47,
+  median_hours_up: 31,
+  median_hours_down: 52,
+  round_trip_pct: 40,
+  by_rise: { '<50': 3, '50–100': 6, '>=100': 3 },
+  by_type: { squeeze: 5, new_money: 4, other: 3 },
+  open: 4,
+  rejected: 18,
+  pending_review: 7,
+  as_of: '2026-12-26T00:00:00Z',
 };
 
 let mock: MockAdapter;
 let client: QueryClient;
 beforeEach(() => {
   mock = new MockAdapter(m2Http);
-  mock.onGet('/library/cycles/stats').reply(200, stats);
+  mock.onGet('/library/v3/cycles/stats').reply(200, stats);
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
 });
-afterEach(() => { cleanup(); client.clear(); mock.restore(); });
+afterEach(() => {
+  cleanup();
+  client.clear();
+  mock.restore();
+});
 
 function Location() {
   const location = useLocation();
@@ -67,226 +97,357 @@ function Location() {
 }
 
 function mount(path: string, element: React.ReactNode) {
-  render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[path]}>
-    <Routes><Route path="*" element={<>{element}<Location /></>} /></Routes>
-  </MemoryRouter></QueryClientProvider>);
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={[path]}>
+        <Routes>
+          <Route path="*" element={<>{element}<Location /></>} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
 }
 
-it('shows the completed-cycle columns and searches by coin', async () => {
-  mock.onGet('/library/cycles').reply(200, { cycles: [cycle], total: 120 });
+it('loads v3 completed cycles, filters out rejected/superseded, and normalizes symbol search', async () => {
+  const rejectedRow: V3Cycle = { ...cycle, id: 103, symbol: 'REJ-USDT-SWAP', status: 'rejected' };
+  const supersededRow: V3Cycle = { ...cycle, id: 104, symbol: 'SUP-USDT-SWAP', status: 'superseded' };
+  mock.onGet('/library/v3/cycles').reply(200, {
+    cycles: [cycle, pendingCycle, rejectedRow, supersededRow],
+    limit: 50,
+    offset: 50,
+    total: 120,
+  });
+
   mount('/library?symbol=BICO&page=1', <DirectionalCycles />);
   const table = await screen.findByRole('table', { name: '已完成周期' });
-  expect(within(table).getByRole('link', { name: 'BICO' }).getAttribute('href')).toBe('/library/cycles/1');
+  expect(within(table).getByRole('link', { name: 'BICO' }).getAttribute('href')).toBe('/library/cycles/101');
   expect(within(table).getByText('116%')).toBeTruthy();
   expect(within(table).getByText('60%')).toBeTruthy();
-  expect(screen.queryByText('共同点')).toBeNull();
-  expect(mock.history.get.find(request => request.url === '/library/cycles')?.params).toEqual({ symbol: 'BICO', limit: 50, offset: 50 });
+  expect(within(table).getByText('已审核·已调整')).toBeTruthy();
+  expect(within(table).getByText('待审核')).toBeTruthy();
+  expect(within(table).getByText('已标判错')).toBeTruthy();
+  // Defensive filter: rejected and superseded rows never appear in 已完成
+  expect(within(table).queryByText('REJ')).toBeNull();
+  expect(within(table).queryByText('SUP')).toBeNull();
+
+  // Never calls legacy v2 endpoints
+  expect(mock.history.get.filter(r => r.url === '/library/cycles')).toHaveLength(0);
+  expect(mock.history.get.find(r => r.url === '/library/v3/cycles')?.params).toEqual({
+    symbol: 'BICO-USDT-SWAP',
+    limit: 50,
+    offset: 50,
+  });
+
   fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'SOL' } });
-  await waitFor(() => expect(mock.history.get.at(-1)?.params).toEqual({ symbol: 'SOL', limit: 50, offset: 0 }));
+  await waitFor(() =>
+    expect(mock.history.get.filter(r => r.url === '/library/v3/cycles').at(-1)?.params).toEqual({
+      symbol: 'SOL-USDT-SWAP',
+      limit: 50,
+      offset: 0,
+    }),
+  );
 });
 
-it('renders global stats and tags, and resets paging when the type changes', async () => {
-  mock.onGet('/library/cycles').reply(200, { cycles: [cycle], total: 120 });
+it('renders v3 stats maps, filters by type and include_unreviewed, and resets paging', async () => {
+  mock.onGet('/library/v3/cycles').reply(200, { cycles: [cycle], limit: 50, offset: 0, total: 120 });
   mount('/library?symbol=BICO&page=2', <DirectionalCycles />);
+
   const section = await screen.findByRole('region', { name: '全部已完成周期' });
   expect(within(section).getByText('40%')).toBeTruthy();
   const byRise = within(section).getByRole('table', { name: '按涨幅' });
   const byType = within(section).getByRole('table', { name: '按类型' });
   expect(within(byRise).getByRole('rowheader', { name: '50–100%' })).toBeTruthy();
-  expect(within(byType).getByRole('columnheader', { name: '跌回起涨价' }).title).toBe('跌回起涨价');
+  expect(within(byRise).getByText('50%')).toBeTruthy();
+  expect(within(byType).getByRole('rowheader', { name: '轧空型' })).toBeTruthy();
   expect(within(section).getByRole('link', { name: '还在跟踪 4 个' }).getAttribute('href')).toBe('/library?tab=open');
-  expect(within(section).getByText('（其中 2 个见顶超过 3 天还没跌够），未计入上面统计。').closest('a')).toBeNull();
-  expect(within(section).getByText(/1 个见顶 30 天未回落已放弃/)).toBeTruthy();
-  expect(screen.getByText('类型只做描述：回测中按类型做空没有优势，不能用来判断方向。')).toBeTruthy();
+  expect(within(section).getByText(/待审核 7 个 · 已排除 18 个/)).toBeTruthy();
+
   const table = await screen.findByRole('table', { name: '已完成周期' });
   expect(within(table).getByText('轧空型').title).toBe('拉升时散户多空比下降，且空头爆仓多于多头。');
+
   fireEvent.change(screen.getByRole('combobox', { name: '周期类型' }), { target: { value: 'squeeze' } });
   await waitFor(() => {
-    expect(mock.history.get.filter(request => request.url === '/library/cycles').at(-1)?.params)
-      .toEqual({ symbol: 'BICO', type: 'squeeze', limit: 50, offset: 0 });
+    expect(mock.history.get.filter(r => r.url === '/library/v3/cycles').at(-1)?.params).toEqual({
+      symbol: 'BICO-USDT-SWAP',
+      type: 'squeeze',
+      limit: 50,
+      offset: 0,
+    });
     expect(screen.getByLabelText('位置').textContent).toBe('/library?symbol=BICO&type=squeeze');
   });
-  fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'SOL' } });
-  await waitFor(() => expect(screen.getByLabelText('位置').textContent).toBe('/library?symbol=SOL&type=squeeze'));
-  expect(mock.history.get.filter(request => request.url === '/library/cycles/stats')).toHaveLength(1);
-});
 
-it('renders fall-type chips with price_only marker and filters by fall_type', async () => {
-  mock.onGet('/library/cycles').reply(200, { cycles: [cycle, priceOnlyCycle], total: 2 });
-  mount('/library?page=2', <DirectionalCycles />);
-  const table = await screen.findByRole('table', { name: '已完成周期' });
-  expect(within(table).getByText('F2 阶梯阴跌')).toBeTruthy();
-  expect(within(table).getByText('F1 一泻到底')).toBeTruthy();
-  expect(within(table).getByText('仅价格')).toBeTruthy();
-
-  fireEvent.change(screen.getByRole('combobox', { name: '下跌形态' }), {
-    target: { value: 'f2_stairstep' },
-  });
+  fireEvent.click(screen.getByRole('checkbox', { name: '含待审核' }));
   await waitFor(() => {
-    expect(mock.history.get.filter(request => request.url === '/library/cycles').at(-1)?.params)
-      .toEqual({ symbol: '', fall_type: 'f2_stairstep', limit: 50, offset: 0 });
-    expect(screen.getByLabelText('位置').textContent).toBe('/library?fall_type=f2_stairstep');
+    expect(mock.history.get.filter(r => r.url === '/library/v3/cycles').at(-1)?.params).toEqual({
+      symbol: 'BICO-USDT-SWAP',
+      type: 'squeeze',
+      include_unreviewed: true,
+      limit: 50,
+      offset: 0,
+    });
   });
+
+  expect(mock.history.get.filter(r => r.url === '/library/v3/cycles/stats')).toHaveLength(1);
 });
 
-it('switches to the open cycles tab, links rows to /markets/:symbol, and shows S -> T + exit chip', async () => {
-  const openCycles: OpenCycle[] = [
+it('switches to the v3 open tab, shows real v3 fields, and links rows to /library/cycles/:id', async () => {
+  const openCycles: V3OpenCycle[] = [
     {
       id: 201,
       symbol: 'BLUR-USDT-SWAP',
-      start_at: '2026-12-16T12:00:00Z',
+      kind: 'multi',
+      status: 'open',
+      start_at: '2026-12-25T12:00:00Z',
       start_price: 0.1,
-      trigger_at: '2026-12-17T02:00:00Z',
-      extreme_at: '2026-12-17T06:00:00Z',
-      extreme_price: 0.17,
-      running_high: 0.175,
-      current_price: 0.168,
-      price_at: '2026-12-17T07:58:00Z',
-      rise_now_pct: 68.0,
-      drawdown_from_high_pct: -4.0,
-      hours_since_trigger: 6.0,
-      rise_type: 's1_slow',
-      top_type: 't3_platform',
-      top_clear_reason: 'broke',
-      exit_signal: 'top_watch',
-      exit_signal_label: '见顶观察',
-      exit_signal_at: '2026-12-17T07:45:00Z',
-      t3_platform_warning: false,
+      trigger_at: '2026-12-26T02:00:00Z',
+      top_at: '2026-12-26T06:00:00Z',
+      top_price: 0.175,
+      low_at: null,
+      low_price: null,
+      rise_pct: 75.0,
+      fall_pct: null,
+      hours_up: 18.0,
+      hours_down: null,
+      evaluated_at: '2026-12-26T08:00:00Z',
+      prior_high_close: 0.14,
+      breakout_at: '2026-12-26T03:00:00Z',
+      latest_hour: '2026-12-26T08:00:00Z',
+      latest_close: 0.168,
+      drawdown_from_top_pct: 4.0,
+      hours_since_start: 20.0,
+      hours_since_top: 2.0,
     },
     {
       id: 202,
       symbol: 'BICO-USDT-SWAP',
-      start_at: '2026-12-17T04:00:00Z',
+      kind: 'fast',
+      status: 'open',
+      start_at: '2026-12-26T07:30:00Z',
       start_price: 0.2,
-      trigger_at: '2026-12-17T07:30:00Z',
-      extreme_at: '2026-12-17T07:45:00Z',
-      extreme_price: 0.26,
-      running_high: 0.26,
-      current_price: 0.26,
-      price_at: '2026-12-17T07:59:00Z',
-      rise_now_pct: 30.0,
-      drawdown_from_high_pct: 0.0,
-      hours_since_trigger: 0.5,
-      rise_type: 's4_build',
-      top_type: 't3_platform',
-      top_clear_reason: null,
-      exit_signal: null,
-      exit_signal_label: null,
-      exit_signal_at: null,
-      t3_platform_warning: true,
+      trigger_at: '2026-12-26T07:45:00Z',
+      top_at: '2026-12-26T07:50:00Z',
+      top_price: 0.26,
+      low_at: null,
+      low_price: null,
+      rise_pct: 30.0,
+      fall_pct: null,
+      hours_up: 0.3,
+      hours_down: null,
+      evaluated_at: '2026-12-26T08:00:00Z',
+      prior_high_close: null,
+      breakout_at: null,
+      latest_hour: '2026-12-26T08:00:00Z',
+      latest_close: 0.26,
+      drawdown_from_top_pct: 0.0,
+      hours_since_start: 0.5,
+      hours_since_top: 0.2,
     },
   ];
-  mock.onGet('/library/cycles').reply(200, { cycles: [cycle], total: 1 });
-  mock.onGet('/library/cycles/open').reply(200, {
+  mock.onGet('/library/v3/cycles').reply(200, { cycles: [cycle], limit: 50, offset: 0, total: 1 });
+  mock.onGet('/library/v3/cycles/open').reply(200, {
     cycles: openCycles,
     total: openCycles.length,
-    as_of: '2026-12-17T08:00:00Z',
+    as_of: '2026-12-26T08:00:00Z',
   });
+
   mount('/library', <DirectionalCycles />);
   await screen.findByRole('table', { name: '已完成周期' });
-  expect(mock.history.get.filter(request => request.url === '/library/cycles/open')).toHaveLength(0);
+  expect(mock.history.get.filter(r => r.url === '/library/v3/cycles/open')).toHaveLength(0);
 
   fireEvent.click(screen.getByRole('tab', { name: '进行中' }));
   const openTable = await screen.findByRole('table', { name: '进行中周期' });
   expect(screen.getByLabelText('位置').textContent).toBe('/library?tab=open');
-  expect(within(openTable).getByRole('link', { name: 'BLUR' }).getAttribute('href'))
-    .toBe('/markets/BLUR-USDT-SWAP');
+  expect(within(openTable).getByRole('link', { name: 'BLUR' }).getAttribute('href')).toBe('/library/cycles/201');
+  expect(within(openTable).getByText('75%')).toBeTruthy();
   expect(within(openTable).getByText('+68%')).toBeTruthy();
   expect(within(openTable).getByText('-4%')).toBeTruthy();
-  expect(within(openTable).getByText('S1 慢逼空')).toBeTruthy();
-  expect(within(openTable).getByText('S4 加仓拉升')).toBeTruthy();
-  expect(within(openTable).getByText('T3 平台派发')).toBeTruthy();
-  expect(within(openTable).getByText('T3 平台破位')).toBeTruthy();
-  expect(within(openTable).getByText('见顶观察')).toBeTruthy();
-  expect(within(openTable).getByText('<1 小时')).toBeTruthy();
-  expect(within(openTable).getByText('T3 高位平台')).toBeTruthy();
+  expect(within(openTable).getAllByText('<1 小时').length).toBeGreaterThanOrEqual(1);
 
   fireEvent.change(screen.getByRole('searchbox', { name: '搜索币种' }), { target: { value: 'BLUR' } });
-  await waitFor(() => expect(
-    mock.history.get.filter(request => request.url === '/library/cycles/open').at(-1)?.params
-  ).toEqual({ symbol: 'BLUR' }));
+  await waitFor(() =>
+    expect(mock.history.get.filter(r => r.url === '/library/v3/cycles/open').at(-1)?.params).toEqual({
+      symbol: 'BLUR-USDT-SWAP',
+    }),
+  );
 
   fireEvent.click(screen.getByRole('tab', { name: '已完成' }));
   await screen.findByRole('table', { name: '已完成周期' });
   expect(screen.getByLabelText('位置').textContent).toBe('/library?symbol=BLUR');
 });
 
-const detail: CycleDetail = {
-  ...cycle, analysis_text: null, analysis_error: null, legacy_analysis: null,
-  profile: null, hourly: [],
-  segments: { pre: [cycle.start_at, cycle.start_at], launch: [cycle.start_at, cycle.top_at],
-    rise: [cycle.start_at, cycle.top_at], top: [cycle.top_at, cycle.top_at], fall: [cycle.top_at, cycle.low_at] },
+it('renders static v3 rules tab without calling /cycles/rules', async () => {
+  mock.onGet('/library/v3/cycles').reply(200, { cycles: [cycle], limit: 50, offset: 0, total: 1 });
+  mount('/library', <DirectionalCycles />);
+  await screen.findByRole('table', { name: '已完成周期' });
+
+  fireEvent.click(screen.getByRole('tab', { name: '规则' }));
+  expect(screen.getByLabelText('位置').textContent).toBe('/library?tab=rules');
+  expect(screen.getByRole('heading', { name: 'v3 周期检测与 AI 审核规则' })).toBeTruthy();
+  expect(screen.getByText(/涨幅≥20% 且回吐≥一半或走平/)).toBeTruthy();
+  expect(screen.getByText(/顶点小时收盘创起涨前7天新高/)).toBeTruthy();
+  expect(screen.getByText(/跌后48h内反弹归上一周期/)).toBeTruthy();
+  expect(screen.getByText(/≤6小时急跌不拆分/)).toBeTruthy();
+  expect(screen.getByText(/起涨\/顶\/结束不落在插针/)).toBeTruthy();
+  expect(screen.getByText(/起涨点最多挪48小时（用户判错了可前移7天）/)).toBeTruthy();
+  expect(screen.getByText(/结束点最多后移30天/)).toBeTruthy();
+  expect(screen.getByText(/AI审核看顶点后30天走势/)).toBeTruthy();
+
+  // Never calls legacy /library/cycles/rules
+  expect(mock.history.get.filter(r => r.url?.includes('rules'))).toHaveLength(0);
+});
+
+const detail: V3CycleDetail = {
+  ...cycle,
+  evaluated_at: '2026-12-15T00:00:00Z',
+  prior_high_close: 0.14,
+  breakout_at: '2026-12-04T08:00:00Z',
+  profile: null,
+  hourly: [
+    {
+      hour: '2026-12-04T00:00:00Z',
+      open: 0.1,
+      high: 0.11,
+      low: 0.098,
+      close: 0.105,
+      volume_usd: 100000,
+      oi_usd: 1500000,
+      funding_bps: -1.2,
+      account_ls: 0.92,
+      top_position_ls: 1.35,
+      long_liq_usd: 1200,
+      short_liq_usd: 9500,
+    },
+  ],
+  segments: {
+    pre: ['2026-12-03T00:00:00Z', cycle.start_at],
+    launch: [cycle.start_at, cycle.trigger_at],
+    rise: [cycle.trigger_at, cycle.top_at],
+    top: [cycle.top_at, cycle.top_at],
+    fall: [cycle.top_at, cycle.low_at!],
+  },
 };
 
-function mountDetail() {
-  return render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/library/cycles/1']}>
-    <Routes><Route path="/library/cycles/:id" element={<DirectionalCycleDetail />} /></Routes>
-  </MemoryRouter></QueryClientProvider>);
+const bars1h: V3CycleBarsResponse = {
+  cycle_id: 101,
+  symbol: 'BICO-USDT-SWAP',
+  status: 'complete',
+  tf: '1h',
+  window_start: '2026-12-01T00:00:00Z',
+  window_end: '2026-12-16T00:00:00Z',
+  data_days: 15,
+  marks: { start_at: cycle.start_at, top_at: cycle.top_at, low_at: cycle.low_at },
+  count: 2,
+  bars: {
+    t: [1796342400, 1796346000],
+    o: [0.1, 0.105],
+    h: [0.11, 0.12],
+    l: [0.098, 0.102],
+    c: [0.105, 0.118],
+    volume_usd: [100000, 180000],
+    oi_usd: [1500000, 1750000],
+    funding_bps: [-1.2, -2.5],
+    account_ls: [0.92, 0.88],
+    top_position_ls: [1.35, 1.42],
+    long_liq_usd: [1200, 800],
+    short_liq_usd: [9500, 14000],
+  },
+};
+
+function mountDetail(id = '101') {
+  return render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={[`/library/cycles/${id}`]}>
+        <Routes>
+          <Route path="/library/cycles/:id" element={<DirectionalCycleDetail />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
 }
 
-it('renders the five phases, legacy narrative and the regenerate action', async () => {
-  mock.onGet('/library/cycles/1').reply(200, {
-    ...detail, analysis_status: 'failed', analysis_error: '生成失败',
-    legacy_analysis: { summary: '旧版复盘正文' },
+it('renders v3 detail, switches bars timeframe, hides old AI analysis, and submits 判错了 feedback', async () => {
+  mock.onGet('/library/v3/cycles/101').reply(200, detail);
+  mock.onGet('/library/v3/cycles/101/bars').reply(config => {
+    const tf = (config.params?.tf ?? '1h') as V3CycleBarsResponse['tf'];
+    return [200, { ...bars1h, tf }];
   });
-  mock.onPost('/library/cycles/1/analysis').reply(202);
-  mountDetail();
+  mock.onPost('/library/v3/cycles/101/feedback').reply(200, {
+    id: 9,
+    cycle_id: 101,
+    user_flagged: true,
+    note: '起涨点偏晚',
+    updated: false,
+  });
+
+  mountDetail('101');
   await screen.findByRole('heading', { name: 'BICO：涨 116% → 跌 60%，9 天' });
   expect(screen.getByText('轧空型').title).toContain('散户多空比下降');
+  expect(screen.getByText('已审核·已调整')).toBeTruthy();
+  expect(screen.getByText('起涨点前移 6 小时至真实放量启动位。')).toBeTruthy();
+
   const table = screen.getByRole('table', { name: '阶段数据' });
-  for (const name of Object.values(phases)) expect(within(table).getByRole('rowheader', { name })).toBeTruthy();
-  expect(screen.getByText('旧版复盘正文')).toBeTruthy();
-  fireEvent.click(screen.getByRole('button', { name: '重试' }));
-  await waitFor(() => expect(mock.history.post).toHaveLength(1));
+  for (const name of Object.values(phases)) {
+    expect(within(table).getByRole('rowheader', { name })).toBeTruthy();
+  }
+
+  // Legacy AI analysis section & regenerate button are hidden on v3 detail
+  expect(screen.queryByRole('heading', { name: 'AI 分析' })).toBeNull();
+  expect(screen.queryByRole('button', { name: '重新生成' })).toBeNull();
+
+  // Bars endpoint loaded with default tf=1h and switches on click to 15m
+  await waitFor(() =>
+    expect(mock.history.get.find(r => r.url === '/library/v3/cycles/101/bars')?.params).toEqual({
+      tf: '1h',
+    }),
+  );
+  fireEvent.click(screen.getByRole('button', { name: '15m' }));
+  await waitFor(() =>
+    expect(mock.history.get.filter(r => r.url === '/library/v3/cycles/101/bars').at(-1)?.params).toEqual({
+      tf: '15m',
+    }),
+  );
+
+  // Submit 判错了 feedback to POST /library/v3/cycles/101/feedback
+  fireEvent.click(screen.getByRole('button', { name: '判错了' }));
+  fireEvent.change(screen.getByRole('textbox', { name: '判错说明' }), {
+    target: { value: '  起涨点偏晚  ' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: '提交判错' }));
+
+  await screen.findByText('已记录判错，将在下次复核中优先修正。');
+  expect(mock.history.post).toHaveLength(1);
+  expect(mock.history.post[0].url).toBe('/library/v3/cycles/101/feedback');
+  expect(JSON.parse(mock.history.post[0].data)).toEqual({ note: '起涨点偏晚' });
 });
 
-it('renders the S -> T -> F strip with T3 broke label, metrics, and empty fallbacks', async () => {
-  mock.onGet('/library/cycles/1').reply(200, {
+it('renders open v3 cycle detail cleanly without 判错了 button', async () => {
+  const openDetail: V3CycleDetail = {
     ...detail,
-    rise_type: 's1_slow',
-    top_type: 't3_platform',
-    top_clear_reason: 'broke',
-    fall_type: 'f2_stairstep',
-    fall_type_basis: 'full',
+    id: 201,
+    status: 'open',
+    low_at: null,
+    low_price: null,
+    end_at: null,
+    end_reason: null,
+    fall_pct: null,
+    hours_down: null,
+    review_verdict: null,
+    review_reason: null,
+    review_model: null,
+    reviewed_at: null,
+  };
+  mock.onGet('/library/v3/cycles/201').reply(200, openDetail);
+  mock.onGet('/library/v3/cycles/201/bars').reply(200, {
+    ...bars1h,
+    cycle_id: 201,
+    status: 'open',
+    marks: { start_at: openDetail.start_at, top_at: openDetail.top_at, low_at: null },
   });
-  mountDetail();
-  const strip = await screen.findByRole('region', { name: '周期链路' });
-  expect(within(strip).getByText('S1 慢逼空')).toBeTruthy();
-  expect(within(strip).getByText('T3 平台破位')).toBeTruthy();
-  expect(within(strip).getByText('F2 阶梯阴跌')).toBeTruthy();
-  expect(within(strip).getByText('2 次')).toBeTruthy();
-  expect(within(strip).getByText('14.6%')).toBeTruthy();
-  expect(within(strip).getByText('-0.9 bps')).toBeTruthy();
-  expect(within(strip).getByText('-42.5%')).toBeTruthy();
-  expect(within(strip).getByText('-0.16%')).toBeTruthy();
 
-  cleanup();
-  client.clear();
-  mock.onGet('/library/cycles/1').reply(200, {
-    ...detail,
-    rise_type: null,
-    top_type: null,
-    top_clear_reason: null,
-    fall_type: null,
-    fall_type_basis: null,
-    fall_metrics: null,
-  });
-  mountDetail();
-  const emptyStrip = await screen.findByRole('region', { name: '周期链路' });
-  expect(within(emptyStrip).getAllByText('—')).toHaveLength(3);
-});
-
-it.each([false, true])('renders stored story paragraphs (structured: %s)', async structured => {
-  const labels = Object.values(phases);
-  const intro = 'BICO 先涨 116%，再跌 60%。';
-  const paragraphs = structured ? [intro, ...labels.map(label => `${label}：阶段正文。`)] : [intro];
-  mock.onGet('/library/cycles/1').reply(200, { ...detail, analysis_text: paragraphs.join('\n\n') });
-  const { container } = mountDetail();
-  await screen.findByText(intro);
-  const rendered = Array.from(container.querySelectorAll('.cycle-story p'));
-  expect(rendered.map(node => node.textContent)).toEqual(paragraphs);
-  expect(rendered.map(node => node.querySelector('strong')?.textContent).filter(Boolean))
-    .toEqual(structured ? labels.map(label => `${label}：`) : []);
+  mountDetail('201');
+  await screen.findByRole('heading', { name: 'BICO：涨 116%（进行中）' });
+  expect(screen.queryByRole('button', { name: '判错了' })).toBeNull();
+  expect(screen.getByText('周期进行中，完成后进入 AI 审核。')).toBeTruthy();
 });
 
 const caseId = '6b56bc33-ca47-4d63-8123-1261d851dab5';
@@ -294,310 +455,19 @@ it.each([
   [`/library/cases/${caseId}`, 200, '/library/cycles/1'],
   [`/library/${caseId}`, 200, '/library/cycles/1'],
   [`/library/${caseId}`, 404, '/library'],
-])('redirects %s with lookup status %i to %s', async (old, status, next) => {
+])('keeps legacy case redirect %s with status %i on old /by-case endpoint -> %s', async (old, status, next) => {
   mock.onGet(`/library/cycles/by-case/${caseId}`).reply(status, status === 200 ? { id: 1 } : {});
-  render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[old]}>
-    <Routes>
-      <Route path="/library/:id" element={<LegacyCaseRedirect />} />
-      <Route path="/library/cases/:id" element={<LegacyCaseRedirect />} />
-      <Route path="/library/cycles/:id" element={<Location />} />
-      <Route path="/library" element={<Location />} />
-    </Routes>
-  </MemoryRouter></QueryClientProvider>);
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={[old]}>
+        <Routes>
+          <Route path="/library/:id" element={<LegacyCaseRedirect />} />
+          <Route path="/library/cases/:id" element={<LegacyCaseRedirect />} />
+          <Route path="/library/cycles/:id" element={<Location />} />
+          <Route path="/library" element={<Location />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
   await waitFor(() => expect(screen.getByLabelText('位置').textContent).toBe(next));
-});
-
-const rulesPayload: LibraryRulesResponse = {
-  as_of: '2026-12-17T08:00:00Z',
-  banner: '规则均处于前瞻验证期，模拟自动下单已关闭',
-  badges: {
-    hindsight: '事后归类 · 仅看结构，非下单依据',
-    forward: '前瞻实测 · 2026-12-16 起',
-    sample_insufficient: '样本不足',
-  },
-  denominators: {
-    st_full: 120,
-    st_insufficient: 18,
-    st_unlabeled: 0,
-    fall_labeled: 138,
-    fall_unlabeled: 0,
-    excludes_majors: true,
-    excluded_symbols: ['BTC-USDT-SWAP', 'ETH-USDT-SWAP'],
-  },
-  sections: [
-    {
-      id: 'rise',
-      title: '涨法 · S1–S5',
-      subtitle: '拉升段（起点 → 最高点）特征归类',
-      filter_param: 'rise_type',
-      denominator: 120,
-      excluded_insufficient: 18,
-      rules: [
-        {
-          key: 's1_slow',
-          code: 'S1',
-          label: 'S1 慢逼空',
-          condition: '拉升 > 6h + 资金费负压 + 散户多空比低点 < 1.0 + 币本位 OI ≥ +30%',
-          role_badge: '做多槽位 Tier 1',
-          role_tone: 'long',
-          role_detail: '进入 8 做多进场槽位（第一梯队）',
-          filter_param: 'rise_type',
-          filter_value: 's1_slow',
-          hindsight: {
-            n: 24,
-            share_pct: 20.0,
-            median_rise_pct: 112.0,
-            median_fall_pct: 54.0,
-            median_hours_up: 36.0,
-            median_hours_down: 72.0,
-            round_trip_pct: 45.8,
-          },
-          forward: {
-            kind: 'slot_x2',
-            available: true,
-            review_date: '2027-01-25',
-            min_n: 30,
-            sample_insufficient: true,
-            note: null,
-            slot_x2: {
-              n: 3,
-              pending: 1,
-              censored: 0,
-              win_rate: 0.67,
-              mean_net: 0.042,
-              mean_excess: 0.031,
-              min_n: 30,
-              sample_insufficient: true,
-              badge: '样本不足',
-              review_date: '2027-01-25',
-            },
-            type_events: {
-              total: 4,
-              pending: 1,
-              n_24h: 3,
-              mean_ret_24h: 0.05,
-              n_72h: 2,
-              mean_ret_72h: 0.02,
-              n_new_high_72h: 2,
-              new_high_72h_rate: 0.5,
-              sample_insufficient: true,
-            },
-          },
-        },
-        {
-          key: 's2_rocket',
-          code: 'S2',
-          label: 'S2 火箭拉升',
-          condition: '拉升 ≤ 6h + 涨幅 ≥ +30% + 空头爆仓 > 多头爆仓',
-          role_badge: '火箭回落纸面空',
-          role_tone: 'paper',
-          role_detail: '绝不进做多槽位；由 rocket_fade 做纸面做空跟踪',
-          filter_param: 'rise_type',
-          filter_value: 's2_rocket',
-          hindsight: {
-            n: 12,
-            share_pct: 10.0,
-            median_rise_pct: 86.0,
-            median_fall_pct: 49.0,
-            median_hours_up: 4.0,
-            median_hours_down: 48.0,
-            round_trip_pct: 66.7,
-          },
-          forward: {
-            kind: 'rocket_fade',
-            available: true,
-            review_date: '2027-02',
-            min_n: 30,
-            sample_insufficient: true,
-            note: null,
-            rocket: {
-              n: 4,
-              scored: 2,
-              mean_x1: 0.08,
-              mean_x2: 0.05,
-              mean_rand_x1: 0.01,
-              mean_rand_x2: 0.01,
-              win_share_x1: 0.5,
-            },
-            type_events: {
-              total: 2,
-              pending: 0,
-              n_24h: 2,
-              mean_ret_24h: -0.06,
-              n_72h: 2,
-              mean_ret_72h: -0.11,
-              n_new_high_72h: 2,
-              new_high_72h_rate: 0.0,
-              sample_insufficient: true,
-            },
-          },
-        },
-      ],
-    },
-    {
-      id: 'top',
-      title: '见顶 · T1–T5',
-      subtitle: '高点与顶后 24h 特征归类',
-      filter_param: 'top_type',
-      denominator: 120,
-      excluded_insufficient: 18,
-      rules: [
-        {
-          key: 't1_blowoff',
-          code: 'T1',
-          label: 'T1 爆空尖顶',
-          condition: '高点成交额 ≥ 3 倍 7 日均量 + 空头爆仓 > 多头爆仓',
-          role_badge: '多单离场 + 禁入槽位',
-          role_tone: 'exit',
-          role_detail: '仅作已持仓多单离场与槽位禁令',
-          filter_param: 'top_type',
-          filter_value: 't1_blowoff',
-          hindsight: {
-            n: 18,
-            share_pct: 15.0,
-            median_rise_pct: 104.0,
-            median_fall_pct: 52.0,
-            median_hours_up: 20.0,
-            median_hours_down: 54.0,
-            round_trip_pct: 61.1,
-          },
-          forward: {
-            kind: 'top_rejected_short',
-            available: true,
-            review_date: null,
-            min_n: 30,
-            sample_insufficient: true,
-            note: '做空回测未通过（仅作多单离场）',
-            type_events: {
-              total: 2,
-              pending: 0,
-              n_24h: 2,
-              mean_ret_24h: -0.04,
-              n_72h: 2,
-              mean_ret_72h: -0.09,
-              n_new_high_72h: 2,
-              new_high_72h_rate: 0.0,
-              sample_insufficient: true,
-            },
-          },
-        },
-      ],
-    },
-    {
-      id: 'fall',
-      title: '下跌 · F1–F5',
-      subtitle: '下跌段事后路径形态归类',
-      filter_param: 'fall_type',
-      denominator: 138,
-      excluded_insufficient: 0,
-      rules: [
-        {
-          key: 'f1_waterfall',
-          code: 'F1',
-          label: 'F1 一泻到底',
-          condition: '跌幅 ≥ 30% + 下跌用时 ≤ 24h + 期间无 ≥ 8% 反弹',
-          role_badge: '事后形态 · 仅标注',
-          role_tone: 'muted',
-          role_detail: '仅在周期完成后用于下跌路径归类',
-          filter_param: 'fall_type',
-          filter_value: 'f1_waterfall',
-          hindsight: {
-            n: 30,
-            share_pct: 21.7,
-            median_rise_pct: 80.0,
-            median_fall_pct: 48.0,
-            median_hours_up: 18.0,
-            median_hours_down: 16.0,
-            round_trip_pct: 70.0,
-          },
-          forward: {
-            kind: 'none',
-            available: false,
-            review_date: null,
-            min_n: 30,
-            sample_insufficient: false,
-            note: '仅作事后结构归类，无前瞻下单轨道',
-          },
-        },
-      ],
-    },
-  ],
-};
-
-it('unifies rise and top labels to RULES.md names and filters by rise_type and top_type', async () => {
-  expect(riseTypeLabels).toEqual({
-    s1_slow: 'S1 慢逼空',
-    s2_rocket: 'S2 火箭拉升',
-    s3_retail_long: 'S3 负费率·散户偏多',
-    s4_build: 'S4 加仓拉升',
-    s5_other: 'S5 普通上涨',
-  });
-  expect(topTypeLabels).toEqual({
-    t1_blowoff: 'T1 爆空尖顶',
-    t2_post_short: 'T2 顶后空头拥挤',
-    t3_platform: 'T3 平台派发',
-    t4_long_crowd: 'T4 多头拥挤回落',
-    t5_other: 'T5 其他/混合见顶',
-  });
-
-  mock.onGet('/library/cycles').reply(200, { cycles: [cycle], total: 1 });
-  mount('/library', <DirectionalCycles />);
-  await screen.findByRole('table', { name: '已完成周期' });
-
-  fireEvent.change(screen.getByRole('combobox', { name: '涨法' }), {
-    target: { value: 's4_build' },
-  });
-  await waitFor(() => {
-    expect(mock.history.get.filter(r => r.url === '/library/cycles').at(-1)?.params)
-      .toEqual({ symbol: '', rise_type: 's4_build', limit: 50, offset: 0 });
-    expect(screen.getByLabelText('位置').textContent).toBe('/library?rise_type=s4_build');
-  });
-
-  fireEvent.change(screen.getByRole('combobox', { name: '见顶' }), {
-    target: { value: 't4_long_crowd' },
-  });
-  await waitFor(() => {
-    expect(mock.history.get.filter(r => r.url === '/library/cycles').at(-1)?.params)
-      .toEqual({ symbol: '', rise_type: 's4_build', top_type: 't4_long_crowd', limit: 50, offset: 0 });
-    expect(screen.getByLabelText('位置').textContent).toBe('/library?rise_type=s4_build&top_type=t4_long_crowd');
-  });
-});
-
-it('renders the rules tab with banner, 3 sections, 3-layer honest badges, and filtered links', async () => {
-  mock.onGet('/library/cycles').reply(200, { cycles: [cycle], total: 1 });
-  mock.onGet('/library/cycles/rules').reply(200, rulesPayload);
-  mount('/library', <DirectionalCycles />);
-  await screen.findByRole('table', { name: '已完成周期' });
-
-  fireEvent.click(screen.getByRole('tab', { name: '规则' }));
-  await screen.findByText('规则均处于前瞻验证期，模拟自动下单已关闭');
-  expect(screen.getByLabelText('位置').textContent).toBe('/library?tab=rules');
-  expect(screen.getByRole('heading', { name: '涨法 · S1–S5' })).toBeTruthy();
-  expect(screen.getByRole('heading', { name: '见顶 · T1–T5' })).toBeTruthy();
-  expect(screen.getByRole('heading', { name: '下跌 · F1–F5' })).toBeTruthy();
-  expect(screen.getAllByText('事后归类 · 仅看结构，非下单依据').length).toBe(4);
-  expect(screen.getAllByText('前瞻实测 · 2026-12-16 起').length).toBe(4);
-  expect(screen.getAllByText('样本不足 (n < 30)').length).toBe(3);
-  expect(screen.getByText('复查 2027-01-25')).toBeTruthy();
-  expect(screen.getByText('复查 2027-02')).toBeTruthy();
-  expect(screen.getByText('做空回测未通过（仅作多单离场）')).toBeTruthy();
-  expect(screen.getByRole('link', { name: '查看 24 个周期 →' }).getAttribute('href'))
-    .toBe('/library?rise_type=s1_slow');
-});
-
-it('shows live vs hindsight source badges on the cycle detail S -> T strip', async () => {
-  mock.onGet('/library/cycles/1').reply(200, {
-    ...detail,
-    rise_type: 's1_slow',
-    rise_type_source: 'live',
-    top_type: 't4_long_crowd',
-    top_type_source: 'hindsight',
-    top_clear_reason: null,
-  });
-  mountDetail();
-  const strip = await screen.findByRole('region', { name: '周期链路' });
-  expect(within(strip).getByText('S1 慢逼空')).toBeTruthy();
-  expect(within(strip).getByText('实时')).toBeTruthy();
-  expect(within(strip).getByText('T4 多头拥挤回落')).toBeTruthy();
-  expect(within(strip).getByText('事后')).toBeTruthy();
 });
