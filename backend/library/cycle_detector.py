@@ -6,9 +6,13 @@ from datetime import datetime
 from math import fsum, isclose, isfinite
 
 from backend.features.hourly import HOUR
+from backend.library.wicks import row_eff_high, row_eff_low, row_is_lower_wick
 from backend.opportunities.phase_hourly import BASE_HOURS, BASE_MIN_CLOSES
 
 DAY = 24 * HOUR
+ROUND_TRIP_TAIL = 48 * HOUR
+BRIEF_CRASH_MAX_HOURS = 6
+ANCHOR_WICK_SNAP_WINDOW = 2 * HOUR
 
 
 def price(value):
@@ -48,6 +52,10 @@ class Cycle:
     low_at: datetime | None = None
     low_price: float | None = None
 
+    def __post_init__(self):
+        # Kept outside dataclass fields() so public cycles.py columns stay unchanged.
+        self.below_count: int = 0
+
     @property
     def kind(self):
         return "fast" if self.extreme_at - self.start_at <= DAY else "multi"
@@ -76,37 +84,142 @@ class Cycle:
     def hours_down(self):
         return None if self.low_at is None else (self.low_at - self.extreme_at) / HOUR
 
-    def observe(self, row):
-        stamp, close, high = row["hour"], row["close"], row["high"]
+    def observe(
+        self,
+        row,
+        *,
+        rt_tail=None,
+        rt_reached: bool = False,
+        split_on_new_high: bool = False,
+        ignore_wicks: bool = False,
+    ):
+        stamp, close = row["hour"], row["close"]
+        high = row_eff_high(row) if ignore_wicks else row["high"]
         self.evaluated_at = stamp
         deadline = self.extreme_at + 30 * DAY
         halfway = (self.start_price + self.extreme_price) / 2
         if stamp > deadline and (self.low_price is None or self.low_price > halfway):
             self.end_reason, self.end_at = "stale", deadline
-            return
+            return rt_reached, None
         if price(high) and high > self.extreme_price:
+            if (
+                rt_reached
+                and split_on_new_high
+                and self.low_at is not None
+                and self.below_count > BRIEF_CRASH_MAX_HOURS
+            ):
+                self.end_reason, self.end_at = "round_trip", self.low_at
+                return rt_reached, high
             self.extreme_at, self.extreme_price = stamp, high
             self.low_at = self.low_price = None
+            rt_reached = False
+            self.below_count = 0
         if stamp <= self.extreme_at:
-            return
+            return rt_reached, None
 
-        self.observe_low(row)
+        self.observe_low(row, ignore_wicks=ignore_wicks)
         halfway = (self.start_price + self.extreme_price) / 2
+        if rt_tail is None:
+            if price(close) and close <= self.start_price:
+                self.end_reason, self.end_at = "round_trip", stamp
+            elif self.low_price is not None and self.low_price <= halfway:
+                if stamp - self.low_at >= 3 * DAY:
+                    self.end_reason, self.end_at = "settled", self.low_at
+            elif stamp - self.extreme_at >= 30 * DAY:
+                self.end_reason, self.end_at = "stale", stamp
+            return False, None
+
         if price(close) and close <= self.start_price:
-            self.end_reason, self.end_at = "round_trip", stamp
+            rt_reached = True
+            self.below_count += 1
+        if rt_reached:
+            if self.low_at is not None and (
+                stamp - self.low_at >= rt_tail or stamp - self.extreme_at >= 30 * DAY
+            ):
+                self.end_reason, self.end_at = "round_trip", self.low_at
         elif self.low_price is not None and self.low_price <= halfway:
             if stamp - self.low_at >= 3 * DAY:
                 self.end_reason, self.end_at = "settled", self.low_at
         elif stamp - self.extreme_at >= 30 * DAY:
             self.end_reason, self.end_at = "stale", stamp
+        return rt_reached, None
 
-    def observe_low(self, row):
-        low = row["low"] if price(row["low"]) else row["close"]
+    def observe_low(self, row, *, ignore_wicks: bool = False):
+        if ignore_wicks:
+            low = row_eff_low(row)
+        else:
+            low = row["low"] if price(row["low"]) else row["close"]
         if price(low) and (self.low_price is None or low < self.low_price):
             self.low_at, self.low_price = row["hour"], low
 
 
-def detect(symbol, rows, *, start=None, existing=(), complete_from=None):
+def _anchor_low(row, *, ignore_wicks: bool) -> float | None:
+    if not ignore_wicks:
+        return row["low"]
+    return row_eff_low(row) if price(row["low"]) else None
+
+
+def _resolve_start_anchor(anchor, recent, current_row):
+    """Snap a lower-wick start anchor to the nearest non-wick bar within +-2h.
+
+    Falls back to the earliest non-wick bar after the wick, or the immediate next
+    bar after the wick using its effective low so a cycle start never sits on a
+    lower-wick bar. Strictly causal: only inspects bars <= current_row["hour"].
+    """
+    if not row_is_lower_wick(anchor):
+        return anchor["hour"], row_eff_low(anchor)
+    anchor_h = anchor["hour"]
+    lo_t = anchor_h - ANCHOR_WICK_SNAP_WINDOW
+    hi_t = anchor_h + ANCHOR_WICK_SNAP_WINDOW
+    candidates = [*recent, current_row]
+    nearby = [
+        bar
+        for bar in candidates
+        if lo_t <= bar["hour"] <= hi_t
+        and not row_is_lower_wick(bar)
+        and price(row_eff_low(bar))
+    ]
+    if nearby:
+        best = min(
+            nearby,
+            key=lambda b: (
+                abs((b["hour"] - anchor_h).total_seconds()),
+                row_eff_low(b),
+                -b["hour"].timestamp(),
+            ),
+        )
+        return best["hour"], row_eff_low(best)
+    after_non_wick = [
+        bar
+        for bar in candidates
+        if bar["hour"] > anchor_h
+        and not row_is_lower_wick(bar)
+        and price(row_eff_low(bar))
+    ]
+    if after_non_wick:
+        best = min(after_non_wick, key=lambda b: b["hour"])
+        return best["hour"], row_eff_low(best)
+    after_any = [
+        bar for bar in candidates if bar["hour"] > anchor_h and price(row_eff_low(bar))
+    ]
+    if after_any:
+        best = min(after_any, key=lambda b: b["hour"])
+        return best["hour"], row_eff_low(best)
+    return anchor["hour"], row_eff_low(anchor)
+
+
+def detect(
+    symbol,
+    rows,
+    *,
+    start=None,
+    existing=(),
+    complete_from=None,
+    use_base_trigger: bool = True,
+    rt_tail=None,
+    split_on_new_high: bool = False,
+    ignore_wicks: bool = False,
+):
     """Yield new cycles and updated open cycles in chronological event order."""
     closes, recent = deque(), deque()
     anchors = deque()
@@ -116,15 +229,19 @@ def detect(symbol, rows, *, start=None, existing=(), complete_from=None):
         (item for item in existing if item.direction == "up" and item.end_at is None),
         None,
     )
+    rt_reached = False
+    if rt_tail is not None and cycle is not None:
+        cycle.below_count = 0
     ended = deque(
         item for item in existing if item.direction == "up" and item.end_at is not None
     )
+    recent_window = DAY + ANCHOR_WICK_SNAP_WINDOW if ignore_wicks else DAY
 
     for row in rows:
         stamp, close = row["hour"], row["close"]
         while closes and closes[0][0] < stamp - BASE_HOURS * HOUR:
             total -= closes.popleft()[1]
-        while recent and recent[0]["hour"] < stamp - DAY:
+        while recent and recent[0]["hour"] < stamp - recent_window:
             recent.popleft()
 
         valid = price(close)
@@ -142,14 +259,26 @@ def detect(symbol, rows, *, start=None, existing=(), complete_from=None):
         base_trigger = daily_trigger = False
         if valid and base is not None:
             above = close >= 1.3 * base
-            base_trigger = above and prior_base is False
+            base_trigger = use_base_trigger and above and prior_base is False
             prior_base = above
         if valid and anchor is not None:
-            above = close >= 1.2 * anchor["low"]
+            above = close >= 1.2 * _anchor_low(anchor, ignore_wicks=ignore_wicks)
             daily_trigger = above and prior_daily is False
             prior_daily = above
         elif valid:
             prior_daily = None
+
+        if (
+            rt_tail is not None
+            and cycle is not None
+            and cycle.evaluated_at is not None
+            and stamp >= cycle.trigger_at
+            and cycle.extreme_at < stamp <= cycle.evaluated_at
+            and valid
+            and close <= cycle.start_price
+        ):
+            rt_reached = True
+            cycle.below_count += 1
 
         while ended and (ended[0].evaluated_at or ended[0].end_at) < stamp:
             ended.popleft()
@@ -157,18 +286,23 @@ def detect(symbol, rows, *, start=None, existing=(), complete_from=None):
         already_processed = ended and ended[0].trigger_at <= stamp
         if in_range and not already_processed:
             if cycle is None and anchor is not None and (base_trigger or daily_trigger):
+                rt_reached = False
+                if ignore_wicks:
+                    start_at, start_price = _resolve_start_anchor(anchor, recent, row)
+                else:
+                    start_at, start_price = anchor["hour"], anchor["low"]
                 cycle = Cycle(
                     symbol,
                     "up",
-                    anchor["hour"],
-                    anchor["low"],
+                    start_at,
+                    start_price,
                     stamp,
-                    anchor["hour"],
-                    anchor["low"],
+                    start_at,
+                    start_price,
                     base,
                 )
                 for bar in recent:
-                    value = bar["high"]
+                    value = row_eff_high(bar) if ignore_wicks else bar["high"]
                     if (
                         bar["hour"] >= cycle.start_at
                         and price(value)
@@ -177,23 +311,43 @@ def detect(symbol, rows, *, start=None, existing=(), complete_from=None):
                         cycle.extreme_at, cycle.extreme_price = bar["hour"], value
                 for bar in recent:
                     if bar["hour"] > cycle.extreme_at:
-                        cycle.observe_low(bar)
+                        cycle.observe_low(bar, ignore_wicks=ignore_wicks)
 
             if cycle is not None and (
                 cycle.evaluated_at is None or stamp > cycle.evaluated_at
             ):
-                cycle.observe(row)
+                rt_reached, split_high = cycle.observe(
+                    row,
+                    rt_tail=rt_tail,
+                    rt_reached=rt_reached,
+                    split_on_new_high=split_on_new_high,
+                    ignore_wicks=ignore_wicks,
+                )
                 if cycle.end_at is not None:
-                    yield cycle
+                    prev = cycle
+                    yield prev
                     cycle = None
+                    rt_reached = False
+                    if split_high is not None:
+                        cycle = Cycle(
+                            symbol,
+                            "up",
+                            prev.low_at,
+                            prev.low_price,
+                            stamp,
+                            stamp,
+                            split_high,
+                            base,
+                            evaluated_at=stamp,
+                        )
 
         if valid:
             total += close
             closes.append((stamp, close))
         recent.append(row)
-        low = row["low"]
+        low = _anchor_low(row, ignore_wicks=ignore_wicks)
         if price(low):
-            while anchors and anchors[-1]["low"] > low:
+            while anchors and _anchor_low(anchors[-1], ignore_wicks=ignore_wicks) > low:
                 anchors.pop()
             anchors.append(row)
 

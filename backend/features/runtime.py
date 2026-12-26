@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 from datetime import datetime, timedelta, timezone
 from time import monotonic
 
@@ -29,6 +30,7 @@ from backend.library.case_anchors import run_case_anchors_hourly
 from backend.library.cycle_analysis import run_pending as run_cycle_analysis
 from backend.library.cycles import LOCK as CYCLE_LIBRARY_LOCK
 from backend.library.cycles import run as run_cycle_library
+from backend.library.okx_v3 import OKXLIB_LOCK, run_okxlib_hourly
 from backend.opportunities.chooser import (
     DEFAULT_MAX_POSITIONS,
     LATEST_DECISION_SQL,
@@ -77,6 +79,18 @@ EXACT_QUEUE_STATE = {
         "liquidation_backlog",
     ),
 }
+
+
+def _okxlib_enabled(settings) -> bool:
+    attr = getattr(settings, "okxlib_enabled", None)
+    if attr is not None:
+        return bool(attr)
+    return os.getenv("OKXLIB_ENABLED", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
 def _feature_tick_has_anomaly(
@@ -183,6 +197,7 @@ class M2Runtime:
                         "phase_hourly": PHASE_HOURLY_LOCK,
                         "cycle_library": CYCLE_LIBRARY_LOCK,
                         "case_anchors": CASE_ANCHORS_LOCK,
+                        "okxlib_cycles": OKXLIB_LOCK,
                     }[name]
                     if not await db.fetchval(
                         "SELECT pg_try_advisory_xact_lock($1)", key
@@ -1040,6 +1055,23 @@ class M2Runtime:
         except Exception:
             log.exception("case_anchors failed")
 
+    async def okxlib_cycles_tick(self):
+        if not _okxlib_enabled(self.settings):
+            return
+
+        async def write(db):
+            summary = await run_okxlib_hourly(db, datetime.now(timezone.utc))
+            log.info(
+                "okxlib_cycles symbols=%(symbols)d cycles=%(cycles)d "
+                "updated=%(updated)d duration_seconds=%(seconds).3f",
+                summary,
+            )
+
+        try:
+            await self._job("okxlib_cycles", write, with_connection=True)
+        except Exception:
+            log.exception("okxlib_cycles failed")
+
     async def cycle_analysis_tick(self):
         if self.stopping:
             return
@@ -1156,6 +1188,17 @@ class M2Runtime:
                 coalesce=True,
                 misfire_grace_time=30,
             )
+            if _okxlib_enabled(self.settings):
+                self.scheduler.add_job(
+                    self.okxlib_cycles_tick,
+                    "cron",
+                    minute=18,
+                    second=20,
+                    id="okxlib_cycles",
+                    max_instances=1,
+                    coalesce=True,
+                    misfire_grace_time=30,
+                )
             now = datetime.now(timezone.utc)
             first_warm = now.replace(second=40, microsecond=0)
             if first_warm <= now:
