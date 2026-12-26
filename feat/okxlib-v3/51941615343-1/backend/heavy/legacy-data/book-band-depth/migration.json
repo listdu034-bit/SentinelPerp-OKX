@@ -1,0 +1,83 @@
+{
+  "version": "2.17.2",
+  "before": [
+    {
+      "oid": 25264,
+      "relname": "_hyper_6_1_chunk",
+      "relfilenode": 25286,
+      "bytes": 0
+    },
+    {
+      "oid": 25270,
+      "relname": "1_1_orderbook_snapshots_pkey",
+      "relfilenode": 25288,
+      "bytes": 8192
+    },
+    {
+      "oid": 25274,
+      "relname": "_hyper_6_1_chunk_orderbook_snapshots_time_idx",
+      "relfilenode": 25289,
+      "bytes": 8192
+    },
+    {
+      "oid": 25275,
+      "relname": "_hyper_6_1_chunk_idx_orderbook_snapshots_symbol_time",
+      "relfilenode": 25290,
+      "bytes": 8192
+    },
+    {
+      "oid": 25280,
+      "relname": "compress_hyper_22_2_chunk",
+      "relfilenode": 25280,
+      "bytes": 8192
+    },
+    {
+      "oid": 25285,
+      "relname": "compress_hyper_22_2_chunk_symbol_exchange__ts_meta_min_1__t_idx",
+      "relfilenode": 25285,
+      "bytes": 16384
+    }
+  ],
+  "after": [
+    {
+      "oid": 25264,
+      "relname": "_hyper_6_1_chunk",
+      "relfilenode": 25286,
+      "bytes": 0
+    },
+    {
+      "oid": 25270,
+      "relname": "1_1_orderbook_snapshots_pkey",
+      "relfilenode": 25288,
+      "bytes": 8192
+    },
+    {
+      "oid": 25274,
+      "relname": "_hyper_6_1_chunk_orderbook_snapshots_time_idx",
+      "relfilenode": 25289,
+      "bytes": 8192
+    },
+    {
+      "oid": 25275,
+      "relname": "_hyper_6_1_chunk_idx_orderbook_snapshots_symbol_time",
+      "relfilenode": 25290,
+      "bytes": 8192
+    },
+    {
+      "oid": 25280,
+      "relname": "compress_hyper_22_2_chunk",
+      "relfilenode": 25280,
+      "bytes": 8192
+    },
+    {
+      "oid": 25285,
+      "relname": "compress_hyper_22_2_chunk_symbol_exchange__ts_meta_min_1__t_idx",
+      "relfilenode": 25285,
+      "bytes": 16384
+    }
+  ],
+  "old_rows": 1000,
+  "lock_timeout_verified": true,
+  "nullable_no_default": true,
+  "rollback_reupgrade": true
+}
