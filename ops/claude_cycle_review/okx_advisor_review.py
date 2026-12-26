@@ -685,9 +685,7 @@ def _log(*parts: Any) -> None:
     print(stamp, "[okx_advisor_review]", *parts, file=sys.stderr, flush=True)
 
 
-def _sh(
-    cmd: Sequence[str], inp: str | None = None
-) -> subprocess.CompletedProcess[str]:
+def _sh(cmd: Sequence[str], inp: str | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(list(cmd), input=inp, capture_output=True, text=True)
 
 
