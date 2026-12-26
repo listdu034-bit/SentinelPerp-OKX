@@ -47,6 +47,7 @@ from backend.library.okx_report_pack import (
     PACK_VERSION,
     build_okx_report_pack,
     build_pack_summary,
+    fetch_library_cohort_metrics,
     fmt_bj,
     format_pack_for_prompt,
 )
@@ -235,7 +236,8 @@ WRITER_SYSTEM_PROMPT = (
     "- phases（最多 8 段，严格对应数据包逐段汇总）：每段填 label（如蓄势/起爆/拉升/"
     "见顶/下跌/震荡）和单个简洁字段 driver——只说谁推动了价格（主动买卖 delta 及占比、"
     "oi_coin 开平仓、空爆/多爆占成交比、盘口变薄/变厚与 OBI、资金费率/基差）；"
-    "平静横盘段最多写一句短句；若数据不足以判断谁推动，直接写「数据不足以判断」。\n"
+    "平静横盘段最多写一句短句；若数据不足以判断谁推动，直接写「数据不足以判断」，"
+    "平静横盘或数据不足段 evidence 可留空数组 []，勿凑数。\n"
     "- anomalies：仅在某指标确属极端（如分位 >=85% 或 <=15%，且样本 >=10）时写；"
     "无极端偏离或样本不足直接返回空数组 []。\n"
     "- hypotheses：合约流已能解释时直接返回空数组 []；只有数据证明不了的推测"
@@ -389,6 +391,25 @@ _TACC_NUM_RE = re.compile(
     r"(?:大户账户人数多空比|大户账户比|top_account_ls)[^，。；;\n]{0,10}\d",
     re.IGNORECASE,
 )
+_CLAUSE_SPLIT_RE = re.compile(r"[，。；;、\n]+")
+
+
+def _has_metric_number_claim(
+    text: str,
+    pattern: re.Pattern[str],
+    neg_markers: tuple[str, ...],
+) -> bool:
+    """Detect numeric claims for a missing source without timestamp/negation FPs."""
+    stripped = _TIMESTAMP_RE.sub(" ", text)
+    for clause in _CLAUSE_SPLIT_RE.split(stripped):
+        part = clause.strip()
+        if not part:
+            continue
+        if any(neg in part for neg in neg_markers):
+            continue
+        if pattern.search(part):
+            return True
+    return False
 
 
 def sanitize_lead_note(note: str | None) -> str:
@@ -1034,23 +1055,23 @@ def lint_report(
             )
         faults.extend(_lint_tags_against_pack(pack, tags))
 
-    # OKX data quality & gap disclosures
+    # OKX data quality & gap disclosures (P1-2: no_*, no_*_before:*, partial_*:*)
     dq = set(pack.get("data_quality") or ())
     gaps_note = str(report.get("data_gaps_note") or "")
-    has_trade_gap = "no_trade" in dq or any(
-        x.startswith("no_trade_before:") for x in dq
-    )
-    has_liq_gap = "no_liq" in dq or any(x.startswith("no_liq_before:") for x in dq)
-    has_book_gap = "no_book" in dq or any(x.startswith("no_book_before:") for x in dq)
-    has_basis_gap = "no_basis" in dq or any(
-        x.startswith("no_basis_before:") for x in dq
-    )
-    has_acc_gap = "no_account_ls" in dq or any(
-        x.startswith("no_account_ls_before:") for x in dq
-    )
-    has_tpos_gap = "no_top_position_ls" in dq or any(
-        x.startswith("no_top_position_ls_before:") for x in dq
-    )
+
+    def _has_gap_tag(name: str) -> bool:
+        return f"no_{name}" in dq or any(
+            x.startswith(f"no_{name}_before:") or x.startswith(f"partial_{name}:")
+            for x in dq
+        )
+
+    has_trade_gap = _has_gap_tag("trade")
+    has_liq_gap = _has_gap_tag("liq")
+    has_book_gap = _has_gap_tag("book")
+    has_basis_gap = _has_gap_tag("basis")
+    has_acc_gap = _has_gap_tag("account_ls")
+    has_tpos_gap = _has_gap_tag("top_position_ls")
+    has_tacc_gap = _has_gap_tag("tacc")
 
     if has_trade_gap and not any(
         tok in gaps_note for tok in ("成交", "主动买卖", "delta")
@@ -1138,7 +1159,7 @@ def lint_report(
             }
         )
     if (
-        "no_tacc" in dq
+        has_tacc_gap
         and "大户账户" not in gaps_note
         and "top_account" not in gaps_note.lower()
     ):
@@ -1174,6 +1195,10 @@ def lint_report(
     pack_nums = _collect_pack_numbers(pack)
     pack_by_id = {str(p["id"]): p for p in pack_phases}
     gaps = pack.get("data_gaps") or {}
+    book_phases = [p for p in pack_phases if _phase_has_book(p)]
+    all_book_low_base = bool(book_phases) and all(
+        bool(p.get("book_low_base")) for p in book_phases
+    )
 
     for loc, txt in text_entries:
         for phrase, cat in _FORBIDDEN_PHRASES:
@@ -1235,7 +1260,11 @@ def lint_report(
                 if p_pack is not None
                 else bool(gaps.get("has_top_account_ls"))
             )
-            if not loc_has_trade and _TRADE_NUM_RE.search(txt):
+            if not loc_has_trade and _has_metric_number_claim(
+                txt,
+                _TRADE_NUM_RE,
+                ("无成交", "缺成交", "无主动买卖", "缺主动买卖", "无delta", "缺delta"),
+            ):
                 faults.append(
                     {
                         "category": "missing_metric_claim",
@@ -1245,7 +1274,9 @@ def lint_report(
                         ),
                     }
                 )
-            if not loc_has_liq and _LIQ_NUM_RE.search(txt):
+            if not loc_has_liq and _has_metric_number_claim(
+                txt, _LIQ_NUM_RE, ("无爆仓", "缺爆仓", "无强平")
+            ):
                 faults.append(
                     {
                         "category": "liq_overclaim",
@@ -1253,7 +1284,12 @@ def lint_report(
                         "detail": "该阶段无爆仓数据，不得引用爆仓数值",
                     }
                 )
-            if p_pack is not None and p_pack.get("liq_lower_bound_strong"):
+            loc_liq_lb_strong = (
+                bool(p_pack.get("liq_lower_bound_strong"))
+                if p_pack is not None
+                else bool(gaps.get("liq_lower_bound_strong"))
+            )
+            if loc_liq_lb_strong:
                 for deny in _NO_LIQ_DENIAL_PHRASES:
                     if deny in txt:
                         faults.append(
@@ -1263,7 +1299,9 @@ def lint_report(
                                 "detail": f"12-06 前爆仓为强下限，禁止断定「{deny}」",
                             }
                         )
-            if not loc_has_book and _BOOK_NUM_RE.search(txt):
+            if not loc_has_book and _has_metric_number_claim(
+                txt, _BOOK_NUM_RE, ("无盘口", "缺盘口")
+            ):
                 faults.append(
                     {
                         "category": "book_overclaim",
@@ -1271,11 +1309,12 @@ def lint_report(
                         "detail": "该阶段无盘口深度数据，不得引用盘口深度数值",
                     }
                 )
-            if (
-                p_pack is not None
-                and p_pack.get("book_low_base")
-                and _BOOK_DEPTH_CHG_PCT_RE.search(txt)
-            ):
+            loc_book_low_base = (
+                bool(p_pack.get("book_low_base"))
+                if p_pack is not None
+                else all_book_low_base
+            )
+            if loc_book_low_base and _BOOK_DEPTH_CHG_PCT_RE.search(txt):
                 faults.append(
                     {
                         "category": "book_overclaim",
@@ -1285,7 +1324,9 @@ def lint_report(
                         ),
                     }
                 )
-            if not loc_has_basis and _BASIS_NUM_RE.search(txt):
+            if not loc_has_basis and _has_metric_number_claim(
+                txt, _BASIS_NUM_RE, ("无基差", "缺基差")
+            ):
                 faults.append(
                     {
                         "category": "missing_metric_claim",
@@ -1293,7 +1334,9 @@ def lint_report(
                         "detail": "该阶段无基差数据，不得引用基差数值",
                     }
                 )
-            if not loc_has_tpos and _TPOS_NUM_RE.search(txt):
+            if not loc_has_tpos and _has_metric_number_claim(
+                txt, _TPOS_NUM_RE, ("无大户持仓", "缺大户持仓")
+            ):
                 faults.append(
                     {
                         "category": "missing_metric_claim",
@@ -1303,7 +1346,11 @@ def lint_report(
                         ),
                     }
                 )
-            if not loc_has_acc and _ACC_NUM_RE.search(txt):
+            if not loc_has_acc and _has_metric_number_claim(
+                txt,
+                _ACC_NUM_RE,
+                ("无账户多空", "缺账户多空", "无全部账户", "缺全部账户"),
+            ):
                 faults.append(
                     {
                         "category": "missing_metric_claim",
@@ -1311,7 +1358,9 @@ def lint_report(
                         "detail": "该阶段无全部账户多空比数据，不得编造或引用该数值",
                     }
                 )
-            if not loc_has_tacc and _TACC_NUM_RE.search(txt):
+            if not loc_has_tacc and _has_metric_number_claim(
+                txt, _TACC_NUM_RE, ("无大户账户", "缺大户账户")
+            ):
                 faults.append(
                     {
                         "category": "missing_metric_claim",
@@ -1405,6 +1454,17 @@ def collect_lint_warnings(
             warnings.append(
                 f"遗漏爆仓峰值：最大单小时空爆 {e['at_bj']} "
                 f"{e['short_liq_k']}k 未在正文提及"
+            )
+    top_lliq = (me.get("top_long_liq_hours") or [])[:1]
+    if top_lliq:
+        e = top_lliq[0]
+        if (
+            str(e.get("long_liq_k")) not in combined
+            and str(e.get("at_bj")) not in combined
+        ):
+            warnings.append(
+                f"遗漏爆仓峰值：最大单小时多爆 {e['at_bj']} "
+                f"{e['long_liq_k']}k 未在正文提及"
             )
 
     # §2.6: cohort reviewed_count < 10 while anomalies cites percentiles
@@ -1714,6 +1774,8 @@ async def export_report_tasks(
     exported: list[dict[str, Any]] = []
 
     async with _acquire(db) as conn:
+        # Fetch cohort metrics ONCE outside the advisory lock (P1-3)
+        cohort_rows = await fetch_library_cohort_metrics(conn)
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock($1)", LOCK)
             rows = await conn.fetch(
@@ -1737,7 +1799,9 @@ async def export_report_tasks(
                 if can_reuse_pack:
                     pack = dict(stored_pack)
                 else:
-                    pack = await build_okx_report_pack(conn, cycle, now=now_utc)
+                    pack = await build_okx_report_pack(
+                        conn, cycle, library_cohort=cohort_rows, now=now_utc
+                    )
 
                 prior_audit = (
                     {} if bounds_drifted else (_decode_json(row["report_audit"]) or {})
@@ -2132,7 +2196,7 @@ async def flag_reports(
                     audit = $4::jsonb,
                     updated_at = $3
                 WHERE cycle_id = ANY($1::bigint[])
-                  AND status IN ('written', 'passed')
+                  AND status IN ('written', 'passed', 'failed')
                 RETURNING cycle_id
                 """,
                 ids,
@@ -2145,6 +2209,44 @@ async def flag_reports(
         "flagged": [cid for cid in ids if cid in flagged_set],
         "skipped": [cid for cid in ids if cid not in flagged_set],
         "note": clean_note,
+    }
+
+
+async def retry_failed_reports(
+    db: Any,
+    cycle_ids: Sequence[int] | None = None,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Reset ``failed`` reports back to ``pending`` with ``attempts = 0`` (P1-5)."""
+    target_ids = [int(cid) for cid in cycle_ids] if cycle_ids else None
+    now_utc = _as_utc(now) if now is not None else datetime.now(UTC)
+    async with _acquire(db) as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", LOCK)
+            rows = await conn.fetch(
+                """
+                UPDATE okxlib.library_cycle_reports
+                SET status = 'pending',
+                    attempts = 0,
+                    claimed_until = NULL,
+                    claim_token = NULL,
+                    next_at = $2,
+                    audit = NULL,
+                    updated_at = $2
+                WHERE status = 'failed'
+                  AND ($1::bigint[] IS NULL OR cycle_id = ANY($1::bigint[]))
+                RETURNING cycle_id
+                """,
+                target_ids,
+                now_utc,
+            )
+    retried_set = {int(r["cycle_id"]) for r in rows}
+    if target_ids is None:
+        return {"retried": sorted(retried_set), "skipped": []}
+    return {
+        "retried": [cid for cid in target_ids if cid in retried_set],
+        "skipped": [cid for cid in target_ids if cid not in retried_set],
     }
 
 
@@ -2294,6 +2396,12 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="lead audit note stored by --flag and appended to the next writer prompt",
     )
     parser.add_argument(
+        "--retry-failed",
+        default=None,
+        metavar="IDS",
+        help="comma-separated cycle IDs (or 'all') to reset failed -> pending",
+    )
+    parser.add_argument(
         "--release",
         default=None,
         metavar="IDS",
@@ -2317,6 +2425,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
             args.show_pack is not None,
             args.approve is not None,
             args.flag is not None,
+            args.retry_failed is not None,
             args.release is not None,
             args.status,
         )
@@ -2324,7 +2433,8 @@ async def _run_cli(args: argparse.Namespace) -> int:
     if actions != 1:
         sys.stderr.write(
             "Specify exactly one action: --export, --apply-responses, "
-            "--list-written, --show-pack, --approve, --flag, --release, or --status\n"
+            "--list-written, --show-pack, --approve, --flag, "
+            "--retry-failed, --release, or --status\n"
         )
         return 2
 
@@ -2380,6 +2490,15 @@ async def _run_cli(args: argparse.Namespace) -> int:
         if args.flag is not None:
             ids = parse_cycle_ids(args.flag) or []
             res = await flag_reports(pool, ids, args.note)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+        if args.retry_failed is not None:
+            rf_ids = (
+                None
+                if args.retry_failed.strip().lower() == "all"
+                else parse_cycle_ids(args.retry_failed)
+            )
+            res = await retry_failed_reports(pool, cycle_ids=rf_ids)
             print(json.dumps(res, ensure_ascii=False))
             return 0
         if args.release is not None:
