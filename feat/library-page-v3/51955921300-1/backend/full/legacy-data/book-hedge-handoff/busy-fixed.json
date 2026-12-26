@@ -1,0 +1,20 @@
+[
+  {
+    "enabled": false,
+    "starts": 289,
+    "rows": 289,
+    "sweep_seconds": 37.643415876999995,
+    "loop_blocks": 2482,
+    "hedge_starts": 0,
+    "all_starts_preclose": true
+  },
+  {
+    "enabled": true,
+    "starts": 289,
+    "rows": 289,
+    "sweep_seconds": 37.72432330000004,
+    "loop_blocks": 2467,
+    "hedge_starts": 0,
+    "all_starts_preclose": true
+  }
+]
