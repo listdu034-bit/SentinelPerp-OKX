@@ -7,6 +7,7 @@ import { CycleTypeTag, ReviewStateTag } from './DirectionalCycles';
 import {
   coin,
   duration,
+  hasStructuredReport,
   number,
   parseReportMarkdown,
   percent,
@@ -17,6 +18,10 @@ import {
   type V3CycleDetail,
   type V3CycleReportResponse,
   type V3FeedbackResponse,
+  type V3ReportAnomaly,
+  type V3ReportEvidence,
+  type V3ReportPhase,
+  type V3StructuredReport,
 } from '../signal/directionalCycles';
 import { libraryGet } from '../signal/library';
 import { localMinute } from '../signal/data';
@@ -149,21 +154,183 @@ function renderMarkdownBlocks(body: string): ReactNode[] {
   return nodes;
 }
 
+const REPORT_TAG_KEY_LABELS: Record<string, string> = {
+  rise_driver: '拉升驱动',
+  top_signal: '见顶特征',
+  fall_driver: '下跌驱动',
+  crowd_pattern: '持仓结构',
+};
+
+function formatEvidenceItem(item: string | V3ReportEvidence): string {
+  if (typeof item === 'string') return item;
+  const head = item.label || item.ref || '';
+  const val = item.value || '';
+  if (head && val) return `${head}: ${val}`;
+  return val || head;
+}
+
+function formatAnomalyItem(item: string | V3ReportAnomaly): {
+  metric: string | null;
+  text: string;
+} {
+  if (typeof item === 'string') return { metric: null, text: item };
+  return {
+    metric: item.metric?.trim() || null,
+    text: (item.summary || item.text || '').trim(),
+  };
+}
+
+function renderPhaseCard(phase: V3ReportPhase, index: number) {
+  const heading = phase.label?.trim() || phase.title?.trim() || phase.id || `阶段 ${index + 1}`;
+  const timeRange =
+    phase.start_bj && phase.end_bj
+      ? `${phase.start_bj} → ${phase.end_bj}`
+      : phase.start_bj || phase.end_bj || null;
+  const driverText = (phase.driver ?? phase.narrative ?? '').trim();
+  const evidence = (phase.evidence ?? [])
+    .map(formatEvidenceItem)
+    .filter(text => text.length > 0);
+  return (
+    <div key={`${phase.id || 'phase'}-${index}`} className="cycle-report-phase">
+      <div className="cycle-report-phase-head">
+        <strong>{heading}</strong>
+        {timeRange && <span className="cycle-report-phase-time">{timeRange}</span>}
+      </div>
+      {driverText && <p className="cycle-report-phase-driver">{driverText}</p>}
+      {evidence.length > 0 && (
+        <ul className="cycle-report-evidence">
+          {evidence.map((ev, evIdx) => (
+            <li key={evIdx}>{ev}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+interface CollapsibleBlock {
+  key: string;
+  title: string;
+  content: ReactNode;
+}
+
+function buildStructuredSections(structured: V3StructuredReport): CollapsibleBlock[] {
+  const blocks: CollapsibleBlock[] = [];
+  const phaseList = structured.phases ?? [];
+  if (phaseList.length > 0) {
+    blocks.push({
+      key: 'phases',
+      title: `阶段拆解（${phaseList.length} 段）`,
+      content: (
+        <div className="cycle-report-phases">
+          {phaseList.map((phase, idx) => renderPhaseCard(phase, idx))}
+        </div>
+      ),
+    });
+  }
+  const anomalyList = (structured.anomalies ?? [])
+    .map(formatAnomalyItem)
+    .filter(item => item.text.length > 0);
+  if (anomalyList.length > 0) {
+    blocks.push({
+      key: 'anomalies',
+      title: `异常特征（${anomalyList.length}）`,
+      content: (
+        <ul className="cycle-report-list">
+          {anomalyList.map((item, idx) => (
+            <li key={idx}>
+              {item.metric && <code>{item.metric}</code>}
+              {item.metric ? ' ' : ''}
+              {item.text}
+            </li>
+          ))}
+        </ul>
+      ),
+    });
+  }
+  const hypotheses = (structured.hypotheses ?? [])
+    .map(item => item.trim())
+    .filter(Boolean);
+  if (hypotheses.length > 0) {
+    blocks.push({
+      key: 'hypotheses',
+      title: `待验证假设（${hypotheses.length}）`,
+      content: (
+        <ul className="cycle-report-list">
+          {hypotheses.map((item, idx) => (
+            <li key={idx}>{item}</li>
+          ))}
+        </ul>
+      ),
+    });
+  }
+  if (structured.post_end_state?.trim()) {
+    blocks.push({
+      key: 'post_end_state',
+      title: '结束后状态',
+      content: <p>{structured.post_end_state.trim()}</p>,
+    });
+  }
+  if (structured.data_gaps_note?.trim()) {
+    blocks.push({
+      key: 'data_gaps_note',
+      title: '数据缺口',
+      content: <p>{structured.data_gaps_note.trim()}</p>,
+    });
+  }
+  return blocks;
+}
+
 export function CycleReportPanel({ report }: { report: V3CycleReportResponse }) {
-  const parsed = parseReportMarkdown(report.markdown);
-  const [collapsed, setCollapsed] = useState<Record<number, boolean>>({});
-  if (!parsed.lead && parsed.sections.length === 0) return null;
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [copied, setCopied] = useState(false);
+
+  const structured = hasStructuredReport(report.report) ? report.report : null;
+  const fallbackMd =
+    !structured && report.markdown?.trim()
+      ? parseReportMarkdown(report.markdown)
+      : null;
+
+  const sections: CollapsibleBlock[] = structured
+    ? buildStructuredSections(structured)
+    : (fallbackMd?.sections ?? []).map((sec, idx) => ({
+        key: `md-${idx}`,
+        title: sec.title,
+        content: renderMarkdownBlocks(sec.body),
+      }));
+
+  const leadNode: ReactNode = structured?.one_liner?.trim() ? (
+    <p>{structured.one_liner.trim()}</p>
+  ) : fallbackMd?.lead ? (
+    renderMarkdownBlocks(fallbackMd.lead)
+  ) : null;
+
+  const tagEntries = structured?.tags
+    ? Object.entries(structured.tags).filter(
+        (entry): entry is [string, string] => Boolean(entry[1] && entry[1].trim()),
+      )
+    : [];
+
+  if (!leadNode && sections.length === 0 && tagEntries.length === 0) return null;
 
   const allCollapsed =
-    parsed.sections.length > 0 &&
-    parsed.sections.every((_, index) => Boolean(collapsed[index]));
+    sections.length > 0 && sections.every(sec => Boolean(collapsed[sec.key]));
 
   const toggleAll = () => {
-    const next: Record<number, boolean> = {};
-    parsed.sections.forEach((_, index) => {
-      next[index] = !allCollapsed;
+    const next: Record<string, boolean> = {};
+    sections.forEach(sec => {
+      next[sec.key] = !allCollapsed;
     });
     setCollapsed(next);
+  };
+
+  const handleCopyMarkdown = () => {
+    const text = report.markdown?.trim();
+    if (!text) return;
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text);
+    }
+    setCopied(true);
   };
 
   return (
@@ -171,7 +338,9 @@ export function CycleReportPanel({ report }: { report: V3CycleReportResponse }) 
       <div className="cycle-report-head">
         <div className="cycle-report-title-group">
           <h2>深度报告</h2>
-          {parsed.title && <span className="cycle-report-doc-title">{parsed.title}</span>}
+          {fallbackMd?.title && (
+            <span className="cycle-report-doc-title">{fallbackMd.title}</span>
+          )}
         </div>
         <div className="cycle-report-head-right">
           <span className="cycle-report-meta">
@@ -179,7 +348,16 @@ export function CycleReportPanel({ report }: { report: V3CycleReportResponse }) 
             {report.writer_model ? ` · ${report.writer_model}` : ''}
             {report.updated_at ? ` · ${localMinute(report.updated_at)}` : ''}
           </span>
-          {parsed.sections.length > 1 && (
+          {report.markdown?.trim() && (
+            <button
+              className="sg-button cycle-report-all-btn"
+              type="button"
+              onClick={handleCopyMarkdown}
+            >
+              {copied ? '已复制 Markdown' : '复制 Markdown'}
+            </button>
+          )}
+          {sections.length > 1 && (
             <button
               className="sg-button cycle-report-all-btn"
               type="button"
@@ -190,17 +368,27 @@ export function CycleReportPanel({ report }: { report: V3CycleReportResponse }) 
           )}
         </div>
       </div>
-      {parsed.lead && (
-        <div className="cycle-report-lead">{renderMarkdownBlocks(parsed.lead)}</div>
+      {tagEntries.length > 0 && (
+        <div className="cycle-report-tags" aria-label="周期标签">
+          {tagEntries.map(([tagKey, tagVal]) => (
+            <span key={tagKey} className="cycle-report-tag">
+              <span className="cycle-report-tag-k">
+                {REPORT_TAG_KEY_LABELS[tagKey] ?? tagKey}
+              </span>
+              <strong>{structured?.tag_labels?.[tagVal] ?? tagVal}</strong>
+            </span>
+          ))}
+        </div>
       )}
-      {parsed.sections.length > 0 && (
+      {leadNode && <div className="cycle-report-lead">{leadNode}</div>}
+      {sections.length > 0 && (
         <div className="cycle-report-sections">
-          {parsed.sections.map((section, index) => {
-            const isOpen = !collapsed[index];
-            const bodyId = `cycle-report-sec-${index}`;
+          {sections.map(section => {
+            const isOpen = !collapsed[section.key];
+            const bodyId = `cycle-report-sec-${section.key}`;
             return (
               <article
-                key={`${section.title}-${index}`}
+                key={section.key}
                 className={`cycle-report-section${isOpen ? ' is-open' : ''}`}
               >
                 <button
@@ -209,7 +397,7 @@ export function CycleReportPanel({ report }: { report: V3CycleReportResponse }) 
                   aria-expanded={isOpen}
                   aria-controls={bodyId}
                   onClick={() =>
-                    setCollapsed(prev => ({ ...prev, [index]: !prev[index] }))
+                    setCollapsed(prev => ({ ...prev, [section.key]: !prev[section.key] }))
                   }
                 >
                   <span className="cycle-report-chevron" aria-hidden="true">
@@ -219,7 +407,7 @@ export function CycleReportPanel({ report }: { report: V3CycleReportResponse }) 
                 </button>
                 {isOpen && (
                   <div id={bodyId} className="cycle-report-body">
-                    {renderMarkdownBlocks(section.body)}
+                    {section.content}
                   </div>
                 )}
               </article>
@@ -303,7 +491,8 @@ export default function DirectionalCycleDetail() {
     queryFn: async ({ signal }) => {
       try {
         const data = await libraryGet<V3CycleReportResponse>(`${path}/report`, signal);
-        return data && data.status === 'passed' && data.markdown?.trim() ? data : null;
+        if (!data || data.status !== 'passed') return null;
+        return hasStructuredReport(data.report) || data.markdown?.trim() ? data : null;
       } catch (err) {
         const status = (err as { response?: { status?: number } })?.response?.status;
         if (status === 404) return null;

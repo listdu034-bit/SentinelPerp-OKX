@@ -43,10 +43,26 @@ def test_command_builders_and_no_sharding():
     assert args.mode == "run"
     assert args.pane == "w4:p1"
     assert args.agent == "advisor-a"
+    assert args.model == "gemini (advisor-a agy)"
     assert args.batch == 2
     assert args.max_batches == 5
     assert not hasattr(args, "shard")
     assert not hasattr(args, "nshard")
+
+    args_custom_model = drv.arguments(
+        [
+            "run",
+            "--pane",
+            "w4:p1",
+            "--agent",
+            "advisor-a",
+            "--model",
+            "gemini-pro-custom",
+            "--root",
+            "/tmp/okx-reports",
+        ]
+    )
+    assert args_custom_model.model == "gemini-pro-custom"
 
     assert drv.build_export_cmd(
         container="sentinelperp-api-1",
@@ -144,7 +160,8 @@ def test_collect_fresh_outputs_and_apply_payload(tmp_path):
 
     good = tmp_path / "2.json"
     good.write_text(
-        '```json\n{"one_liner":"逼空拉升后回落","phases":[]}\n```',
+        '```json\n{"one_liner":"逼空拉升后回落","phases":[],'
+        '"post_end_state":"已回落"}\n```',
         encoding="utf-8",
     )
     os.utime(good, (prompt_t + 5, prompt_t + 5))
@@ -153,24 +170,55 @@ def test_collect_fresh_outputs_and_apply_payload(tmp_path):
     non_obj.write_text("[1, 2, 3]", encoding="utf-8")
     os.utime(non_obj, (prompt_t + 5, prompt_t + 5))
 
-    valid, bad, reasons = drv.collect_fresh_outputs(tmp_path, [1, 2, 3, 4], prompt_t)
+    missing_req = tmp_path / "5.json"
+    missing_req.write_text('{"one_liner":"only one key"}', encoding="utf-8")
+    os.utime(missing_req, (prompt_t + 5, prompt_t + 5))
+
+    tasks_by_id = {
+        2: {
+            "cycle_id": 2,
+            "task_id": "tok-2",
+            "json_schema": {
+                "type": "object",
+                "required": ["one_liner", "phases", "post_end_state"],
+            },
+        },
+        5: {
+            "cycle_id": 5,
+            "task_id": "tok-5",
+            "json_schema": {
+                "type": "object",
+                "required": ["one_liner", "phases", "post_end_state"],
+            },
+        },
+    }
+    valid, bad, reasons = drv.collect_fresh_outputs(
+        tmp_path, [1, 2, 3, 4, 5], prompt_t, tasks_by_id=tasks_by_id
+    )
     assert list(valid.keys()) == [2]
     assert valid[2]["one_liner"] == "逼空拉升后回落"
-    assert bad == [1, 3, 4]
+    assert bad == [1, 3, 4, 5]
     assert reasons[1] == "stale_mtime"
     assert reasons[3] == "non_object_json"
     assert reasons[4] == "missing"
+    assert reasons[5] == "missing_required:phases,post_end_state"
 
     tasks = [
-        {"cycle_id": 2, "task_id": "task-2", "symbol": "BICO-USDT-SWAP"},
-        {"cycle_id": 4, "task_id": "task-4", "symbol": "EDEN-USDT-SWAP"},
+        {"cycle_id": 2, "task_id": "tok-2", "symbol": "BICO-USDT-SWAP"},
+        {"cycle_id": 5, "task_id": "tok-5", "symbol": "EDEN-USDT-SWAP"},
     ]
-    payload = drv.build_apply_payload(tasks, valid, agent="adv-1")
+    payload = drv.build_apply_payload(
+        tasks, valid, agent="adv-1", model="gemini (adv-1 agy)"
+    )
     assert payload == [
         {
             "cycle_id": 2,
-            "task_id": "task-2",
-            "response": {"one_liner": "逼空拉升后回落", "phases": []},
+            "task_id": "tok-2",
+            "response": {
+                "one_liner": "逼空拉升后回落",
+                "phases": [],
+                "post_end_state": "已回落",
+            },
             "model": "gemini (adv-1 agy)",
         }
     ]
@@ -264,7 +312,7 @@ def test_driver_run_happy_path_and_blocked_abort(tmp_path):
                     "prompt_version": "okx-report-v1",
                     "system_prompt": "rules",
                     "user_prompt": "pack-101",
-                    "json_schema": {"type": "object"},
+                    "json_schema": {"type": "object", "required": ["one_liner"]},
                 },
                 {
                     "cycle_id": 102,
@@ -273,20 +321,26 @@ def test_driver_run_happy_path_and_blocked_abort(tmp_path):
                     "prompt_version": "okx-report-v1",
                     "system_prompt": "rules",
                     "user_prompt": "pack-102",
-                    "json_schema": {"type": "object"},
+                    "json_schema": {
+                        "type": "object",
+                        "required": ["one_liner", "phases"],
+                    },
                 },
             ]
             return subprocess.CompletedProcess(
                 cmd, 0, stdout=json.dumps(tasks), stderr=""
             )
         if cmd[:3] == ["herdr", "agent", "prompt"]:
-            # Simulate advisor writing valid JSON for 101 only (102 missing)
+            # 101 matches json_schema; 102 misses required 'phases' -> released!
             out_dir = tmp_path / "out"
             out_dir.mkdir(parents=True, exist_ok=True)
             f101 = out_dir / "101.json"
             f101.write_text('{"one_liner":"ok"}', encoding="utf-8")
             future = os.path.getmtime(f101) + 5.0
             os.utime(f101, (future, future))
+            f102 = out_dir / "102.json"
+            f102.write_text('{"one_liner":"missing phases"}', encoding="utf-8")
+            os.utime(f102, (future, future))
             return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
         if cmd[:3] == ["herdr", "agent", "get"]:
             return subprocess.CompletedProcess(

@@ -521,12 +521,60 @@ export interface V3FeedbackResponse {
   updated: boolean;
 }
 
+export interface V3ReportEvidence {
+  ref?: string;
+  value?: string;
+  label?: string;
+}
+
+export interface V3ReportPhase {
+  id: string;
+  label?: string;
+  title?: string;
+  start_bj?: string;
+  end_bj?: string;
+  driver?: string;
+  narrative?: string;
+  evidence?: (string | V3ReportEvidence)[];
+}
+
+export interface V3ReportAnomaly {
+  metric?: string;
+  summary?: string;
+  text?: string;
+}
+
+export interface V3StructuredReport {
+  one_liner?: string;
+  phases?: V3ReportPhase[];
+  anomalies?: (string | V3ReportAnomaly)[];
+  hypotheses?: string[];
+  post_end_state?: string;
+  data_gaps_note?: string;
+  tags?: Record<string, string | null | undefined>;
+  tag_labels?: Record<string, string>;
+}
+
 export interface V3CycleReportResponse {
   status: 'passed';
-  markdown: string;
-  report?: Record<string, unknown> | null;
+  markdown: string | null;
+  report?: V3StructuredReport | null;
   writer_model: string | null;
   updated_at: string | null;
+}
+
+export function hasStructuredReport(
+  report: V3StructuredReport | null | undefined,
+): report is V3StructuredReport {
+  if (!report || typeof report !== 'object') return false;
+  return Boolean(
+    report.one_liner?.trim() ||
+      (Array.isArray(report.phases) && report.phases.length > 0) ||
+      (Array.isArray(report.anomalies) && report.anomalies.length > 0) ||
+      (Array.isArray(report.hypotheses) && report.hypotheses.length > 0) ||
+      report.post_end_state?.trim() ||
+      report.data_gaps_note?.trim(),
+  );
 }
 
 export interface ParsedReportSection {

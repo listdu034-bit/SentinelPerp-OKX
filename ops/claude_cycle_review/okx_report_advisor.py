@@ -198,12 +198,42 @@ def list_fresh_json_ids(
     return fresh
 
 
+def extract_required_keys(task: Mapping[str, Any] | None) -> list[str]:
+    """Extract required top-level keys dynamically from a task's json_schema."""
+    if not isinstance(task, Mapping):
+        return []
+    schema = task.get("json_schema")
+    if not isinstance(schema, Mapping):
+        return []
+    req = schema.get("required")
+    if not isinstance(req, list):
+        return []
+    return [str(k) for k in req if isinstance(k, str) and k.strip()]
+
+
+def validate_output_against_schema(
+    obj: Any,
+    task: Mapping[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Check advisor output is a JSON object with all keys required by json_schema."""
+    if not isinstance(obj, Mapping):
+        return False, "non_object_json"
+    required = extract_required_keys(task)
+    if required:
+        missing = [k for k in required if k not in obj]
+        if missing:
+            return False, f"missing_required:{','.join(missing)}"
+    return True, ""
+
+
 def collect_fresh_outputs(
     out_dir: str | Path,
     expected_ids: Sequence[int],
     prompt_mtime: float,
+    *,
+    tasks_by_id: Mapping[int, Mapping[str, Any]] | None = None,
 ) -> tuple[dict[int, dict[str, Any]], list[int], dict[int, str]]:
-    """Read advisor JSON objects newer than ``prompt_mtime``."""
+    """Read advisor JSON objects newer than ``prompt_mtime`` matching json_schema."""
     root = Path(out_dir)
     valid: dict[int, dict[str, Any]] = {}
     bad: list[int] = []
@@ -232,11 +262,13 @@ def collect_fresh_outputs(
             bad.append(cid)
             reasons[cid] = f"invalid_json({type(exc).__name__})"
             continue
-        if not isinstance(parsed, dict):
+        task = tasks_by_id.get(cid) if tasks_by_id is not None else None
+        ok, err = validate_output_against_schema(parsed, task)
+        if not ok:
             bad.append(cid)
-            reasons[cid] = "non_object_json"
+            reasons[cid] = err
             continue
-        valid[cid] = parsed
+        valid[cid] = dict(parsed)
     return valid, bad, reasons
 
 
@@ -245,9 +277,10 @@ def build_apply_payload(
     outputs_by_id: Mapping[int, Mapping[str, Any]],
     *,
     agent: str,
+    model: str | None = None,
 ) -> list[dict[str, Any]]:
     """Build ``okx_reports --apply-responses -`` JSON payload for valid outputs."""
-    model = default_advisor_model(agent)
+    writer_model = (model or "").strip() or default_advisor_model(agent)
     payload: list[dict[str, Any]] = []
     for task in tasks:
         cid = int(task["cycle_id"])
@@ -257,9 +290,11 @@ def build_apply_payload(
         payload.append(
             {
                 "cycle_id": cid,
-                "task_id": task.get("task_id"),
+                "task_id": str(task["task_id"])
+                if task.get("task_id") is not None
+                else None,
                 "response": dict(resp),
-                "model": model,
+                "model": writer_model,
             }
         )
     return payload
@@ -555,15 +590,18 @@ class ReportAdvisorDriver:
             if state == "done":
                 break
 
+        tasks_by_id = {int(t["cycle_id"]): t for t in tasks}
         valid_by_id, bad_ids, reasons = collect_fresh_outputs(
-            out_dir, expected_ids, prompt_sent_at
+            out_dir, expected_ids, prompt_sent_at, tasks_by_id=tasks_by_id
         )
         if bad_ids:
             detail = ", ".join(f"{cid}={reasons[cid]}" for cid in bad_ids)
             _log(f"missing/invalid outputs ({tag}): {detail}; releasing claims")
             self._release(bad_ids)
 
-        payload = build_apply_payload(tasks, valid_by_id, agent=self.args.agent)
+        payload = build_apply_payload(
+            tasks, valid_by_id, agent=self.args.agent, model=self.args.model
+        )
         if not payload:
             return {"processed": 0, "written": 0, "lint_failed": [], "skipped": 0}
 
@@ -667,6 +705,11 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p_run = sub.add_parser("run", help="Drive an advisor pane to write OKX v3 reports.")
     p_run.add_argument("--pane", required=True)
     p_run.add_argument("--agent", required=True)
+    p_run.add_argument(
+        "--model",
+        default=None,
+        help="Writer model label (default: 'gemini (<agent> agy)').",
+    )
     p_run.add_argument("--batch", type=int, default=DEFAULT_BATCH)
     p_run.add_argument("--max-batches", type=int, default=DEFAULT_MAX_BATCHES)
     p_run.add_argument("--root", required=True)
@@ -702,6 +745,8 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--max-batches must be >= 1")
         if args.lease_minutes is not None and args.lease_minutes < 1:
             parser.error("--lease-minutes must be >= 1")
+        if not (args.model or "").strip():
+            args.model = default_advisor_model(args.agent)
     return args
 
 
