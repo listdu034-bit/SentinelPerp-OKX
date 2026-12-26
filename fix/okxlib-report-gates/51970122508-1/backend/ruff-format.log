@@ -1,0 +1,23 @@
+unformatted: File would be reformatted
+   --> tests/test_okxlib_reports.py:806:41
+    |
+805 |     assert any(
+    -         f["category"] == "tags_mismatch"
+    -         for f in rep_mod.lint_report(pack_div, rep_div)
+806 +         f["category"] == "tags_mismatch" for f in rep_mod.lint_report(pack_div, rep_div)
+807 |     )
+808 |     rep_div["tags"]["crowd_pattern"] = "retail_fomo_chase"
+809 |     assert any(
+    -         f["category"] == "tags_mismatch"
+    -         for f in rep_mod.lint_report(pack_div, rep_div)
+810 +         f["category"] == "tags_mismatch" for f in rep_mod.lint_report(pack_div, rep_div)
+811 |     )
+--------------------------------------------------------------------------------
+868 |         assert any(
+    -             f["category"] == "tags_mismatch"
+    -             for f in rep_mod.lint_report(pack_up, r_up)
+869 +             f["category"] == "tags_mismatch" for f in rep_mod.lint_report(pack_up, r_up)
+870 |         )
+    |
+
+1 file would be reformatted, 329 files already formatted
