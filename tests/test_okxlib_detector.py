@@ -14,6 +14,7 @@ from uuid import uuid4
 import asyncpg
 import pytest
 
+from backend.config.settings import Settings
 from backend.features import runtime as runtime_mod
 from backend.features.hourly import HOUR
 from backend.library import cycles as public_cycles
@@ -339,8 +340,17 @@ async def test_okx_v3_cli_and_dry_run_readonly(monkeypatch):
 
 
 async def test_runtime_okxlib_gate_default_off_and_enabled_lock(monkeypatch):
-    """M2Runtime schedules okxlib_cycles only when OKXLIB_ENABLED is truthy."""
+    """M2Runtime schedules okxlib_cycles only when Settings/OKXLIB_ENABLED is truthy."""
     monkeypatch.delenv("OKXLIB_ENABLED", raising=False)
+    assert Settings(_env_file=None).okxlib_enabled is False
+    assert (
+        runtime_mod._okxlib_enabled(Settings(_env_file=None, okxlib_enabled=True))
+        is True
+    )
+    assert (
+        runtime_mod._okxlib_enabled(Settings(_env_file=None, okxlib_enabled=False))
+        is False
+    )
 
     def _make_runtime(okxlib_flag=None):
         rt = object.__new__(runtime_mod.M2Runtime)
@@ -405,6 +415,49 @@ async def test_runtime_okxlib_gate_default_off_and_enabled_lock(monkeypatch):
     assert locks_taken == [okx_v3.OKXLIB_LOCK]
     assert okx_v3.OKXLIB_LOCK == 420240
     assert called_hourly == [True]
+
+
+async def test_okx_v3_statement_timeout_in_hourly_and_cli_main(monkeypatch):
+    """A-P1-1: both run_okxlib_hourly and CLI main enforce a 30s statement_timeout."""
+    executed_sql: list[str] = []
+
+    class FakeHourlyDB:
+        async def execute(self, sql, *args):
+            executed_sql.append(sql)
+
+        async def fetch(self, sql, *args):
+            return []
+
+    summary = await okx_v3.run_okxlib_hourly(FakeHourlyDB(), T0 + 10 * HOUR)
+    assert summary["symbols"] == 0
+    assert executed_sql[0] == "SET LOCAL statement_timeout = '30s'"
+
+    connect_calls: list[dict] = []
+
+    class FakeConn:
+        async def close(self):
+            return None
+
+    async def fake_connect(dsn, *, server_settings=None):
+        connect_calls.append({"dsn": dsn, "server_settings": server_settings})
+        return FakeConn()
+
+    async def fake_backfill(db, now, *, apply=False, start=None, symbols=None):
+        return {"mode": "dry-run", "totals": {"symbols_checked": 0}}
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://test/db")
+    monkeypatch.setattr(okx_v3.asyncpg, "connect", fake_connect)
+    monkeypatch.setattr(okx_v3, "backfill_okxlib", fake_backfill)
+    await okx_v3.main(["--dry-run"])
+    assert connect_calls == [
+        {
+            "dsn": "postgresql://test/db",
+            "server_settings": {
+                "application_name": "okxlib_v3",
+                "statement_timeout": "30000",
+            },
+        }
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -640,13 +693,19 @@ async def test_okxlib_backfill_supersede_hourly_and_public_isolation(okxlib_db):
         ),
     ]
     await _write_public_hourly(conn, sym_live, live_bars)
-    await okx_v3.run_okxlib_hourly(conn, live_t0 + 32 * HOUR + timedelta(minutes=18))
+    async with conn.transaction():
+        await okx_v3.run_okxlib_hourly(
+            conn, live_t0 + 32 * HOUR + timedelta(minutes=18)
+        )
     mid_live = await conn.fetchrow(
         "SELECT status FROM okxlib.library_cycles WHERE symbol = $1", sym_live
     )
     assert mid_live is not None and mid_live["status"] == "open"
 
-    await okx_v3.run_okxlib_hourly(conn, live_t0 + 82 * HOUR + timedelta(minutes=18))
+    async with conn.transaction():
+        await okx_v3.run_okxlib_hourly(
+            conn, live_t0 + 82 * HOUR + timedelta(minutes=18)
+        )
     done_live = await conn.fetchrow(
         "SELECT status, end_reason FROM okxlib.library_cycles WHERE symbol = $1",
         sym_live,

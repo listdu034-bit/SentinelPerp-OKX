@@ -82,15 +82,10 @@ EXACT_QUEUE_STATE = {
 
 
 def _okxlib_enabled(settings) -> bool:
-    attr = getattr(settings, "okxlib_enabled", None)
-    if attr is not None:
-        return bool(attr)
-    return os.getenv("OKXLIB_ENABLED", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    raw = os.getenv("OKXLIB_ENABLED")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(getattr(settings, "okxlib_enabled", False))
 
 
 def _feature_tick_has_anomaly(

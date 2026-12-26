@@ -441,6 +441,7 @@ async def supersede_cycle(
 async def run_okxlib_hourly(db, now: datetime) -> dict[str, Any]:
     """Hourly detector tick for okxlib.* (runs under OKXLIB_LOCK in M2Runtime)."""
     began = perf_counter()
+    await db.execute("SET LOCAL statement_timeout = '30s'")
     through = final_minute(now)
     end = floor_hour(through + MINUTE)
     start = end - 48 * HOUR
@@ -973,7 +974,10 @@ async def main(argv=None):
     args = arguments(argv)
     db = await asyncpg.connect(
         os.environ["DATABASE_URL"],
-        server_settings={"application_name": "okxlib_v3"},
+        server_settings={
+            "application_name": "okxlib_v3",
+            "statement_timeout": "30000",
+        },
     )
     try:
         payload = await backfill_okxlib(

@@ -34,6 +34,7 @@ from backend.api.routes import (
     instruments,
     jev_settings,
     library_cycles,
+    library_cycles_v3,
     liquidations,
     m2,
     mark_index,
@@ -218,6 +219,12 @@ def create_app(settings=None):
         library_cycles.router,
         prefix="/api",
         tags=["Cycle library"],
+        dependencies=[Depends(current_user)],
+    )
+    app.include_router(
+        library_cycles_v3.router,
+        prefix="/api",
+        tags=["Cycle library v3"],
         dependencies=[Depends(current_user)],
     )
     app.include_router(
