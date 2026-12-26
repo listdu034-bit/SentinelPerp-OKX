@@ -3035,6 +3035,12 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Claim up to N eligible okxlib cycles and print JSON tasks to stdout.",
     )
     parser.add_argument(
+        "--lease-minutes",
+        type=int,
+        default=None,
+        help="Claim lease duration in minutes for --export (default: 30).",
+    )
+    parser.add_argument(
         "--apply-responses",
         type=str,
         default=None,
@@ -3088,7 +3094,14 @@ async def _run_cli(args: argparse.Namespace) -> int:
     try:
         cids = parse_cycle_ids(args.cycle_ids)
         if args.export > 0:
-            tasks = await export_review_tasks(pool, args.export, cycle_ids=cids)
+            lease = CLAIM_LEASE_DURATION
+            if args.lease_minutes is not None:
+                if args.lease_minutes < 1:
+                    raise ValueError("--lease-minutes must be >= 1")
+                lease = timedelta(minutes=args.lease_minutes)
+            tasks = await export_review_tasks(
+                pool, args.export, cycle_ids=cids, lease_duration=lease
+            )
             print(json.dumps(tasks, ensure_ascii=False, allow_nan=False))
             return 0
         if args.apply_responses is not None:
