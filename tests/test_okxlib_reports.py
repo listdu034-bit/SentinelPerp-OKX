@@ -1005,11 +1005,11 @@ async def test_okxlib_reports_end_to_end_amended_contract_and_invalidations(
             start_at, start_price, trigger_at,
             extreme_at, extreme_price, low_at, low_price,
             end_at, end_reason, evaluated_at,
-            move_pct, fall_pct, hours_up, hours_down
+            move_pct, fall_pct, hours_up, hours_down, sources
         ) VALUES (
             $1, 'up', 'fast', 'complete',
             $2, 1.0, $3, $4, 2.0, $5, 1.1,
-            $5, 'round_trip', $5, 1.0, 45.0, 5.0, 12.0
+            $5, 'round_trip', $5, 1.0, 45.0, 5.0, 12.0, ARRAY['detector']
         )
         RETURNING id
         """,
@@ -1138,8 +1138,7 @@ async def test_okxlib_reports_end_to_end_amended_contract_and_invalidations(
     retry_res = await rep_mod.retry_failed_reports(conn, [cid2, cid1], now=now_dt)
     assert retry_res == {"retried": [cid2], "skipped": [cid1]}
     row2_retried = await conn.fetchrow(
-        "SELECT status, attempts FROM okxlib.library_cycle_reports "
-        "WHERE cycle_id = $1",
+        "SELECT status, attempts FROM okxlib.library_cycle_reports WHERE cycle_id = $1",
         cid2,
     )
     assert row2_retried["status"] == "pending"
@@ -1263,8 +1262,7 @@ async def test_okxlib_reports_end_to_end_amended_contract_and_invalidations(
 
     # Mutation path 5: okx_v3.supersede_cycle also invalidates any passed report
     await conn.execute(
-        "UPDATE okxlib.library_cycle_reports SET status = 'passed' "
-        "WHERE cycle_id = $1",
+        "UPDATE okxlib.library_cycle_reports SET status = 'passed' WHERE cycle_id = $1",
         cid1,
     )
     await okx_v3.supersede_cycle(conn, cid1, now=now_dt)

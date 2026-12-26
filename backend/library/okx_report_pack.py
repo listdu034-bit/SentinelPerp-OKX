@@ -2306,9 +2306,7 @@ def format_pack_for_prompt(pack: Mapping[str, Any]) -> str:
             l_pct = _fmt_num(ph.get("long_liq_vol_pct"), "%")
             s_pct = _fmt_num(ph.get("short_liq_vol_pct"), "%")
             lb_s = (
-                " [liq_lower_bound_strong]"
-                if ph.get("liq_lower_bound_strong")
-                else ""
+                " [liq_lower_bound_strong]" if ph.get("liq_lower_bound_strong") else ""
             )
             vol_line += (
                 f" | lliq {ph['long_liq_k']}k({l_pct}) "

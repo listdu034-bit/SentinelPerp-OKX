@@ -1578,13 +1578,10 @@ def build_writer_prompt(
         if clean:
             sections.append(
                 "## 领队审核修改意见"
-                "（必须逐条落实，但正文与数据缺口不得提及改稿过程）\n"
-                + clean
+                "（必须逐条落实，但正文与数据缺口不得提及改稿过程）\n" + clean
             )
     if prior_faults:
-        fault_lines = [
-            "## 代码校验未通过的问题（请逐条修正，正文不得提及校验过程）"
-        ]
+        fault_lines = ["## 代码校验未通过的问题（请逐条修正，正文不得提及校验过程）"]
         for flt in prior_faults:
             fault_lines.append(
                 f"- [{flt.get('category', 'other')}] {flt.get('location', '')}："
@@ -1963,9 +1960,7 @@ async def apply_report_responses(
                 if faults:
                     next_attempts = attempts + 1
                     new_status = (
-                        "failed"
-                        if next_attempts >= MAX_REPORT_ATTEMPTS
-                        else "pending"
+                        "failed" if next_attempts >= MAX_REPORT_ATTEMPTS else "pending"
                     )
                     audit_obj = {
                         "stage": "code_lint",
