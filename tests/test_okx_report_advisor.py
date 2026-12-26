@@ -453,6 +453,93 @@ def test_driver_run_happy_path_and_blocked_abort(tmp_path):
     assert any(c[-2:] == ["--release", "201"] for c in blocked_calls)
 
 
+def test_driver_cycle_ids_loops_across_multiple_batches(tmp_path):
+    drv = _load_driver()
+    remaining = [101, 102, 103, 104]
+    applied_all: list[int] = []
+
+    def _runner(cmd: list[str], inp: str | None = None):
+        if "--export" in cmd:
+            assert "--cycle-ids" in cmd
+            assert cmd[cmd.index("--cycle-ids") + 1] == "101,102,103,104"
+            batch_ids = remaining[:2]
+            del remaining[:2]
+            tasks = [
+                {
+                    "cycle_id": cid,
+                    "symbol": f"S{cid}-USDT-SWAP",
+                    "task_id": f"tok-{cid}",
+                    "prompt_version": "v1",
+                    "system_prompt": "s",
+                    "user_prompt": "u",
+                    "json_schema": {"type": "object", "required": ["one_liner"]},
+                }
+                for cid in batch_ids
+            ]
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps(tasks), stderr=""
+            )
+        if cmd[:3] == ["herdr", "agent", "prompt"]:
+            out_dir = tmp_path / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for cid in (101, 102, 103, 104):
+                p = out_dir / f"{cid}.json"
+                p.write_text(f'{{"one_liner":"ok {cid}"}}', encoding="utf-8")
+                fut = os.path.getmtime(p) + 5.0
+                os.utime(p, (fut, fut))
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+        if cmd[:3] == ["herdr", "agent", "get"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout='{"agent_status":"idle"}', stderr=""
+            )
+        if "--apply-responses" in cmd:
+            items = json.loads(inp or "[]")
+            applied_all.extend(item["cycle_id"] for item in items)
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    {
+                        "processed": len(items),
+                        "written": len(items),
+                        "lint_failed": [],
+                        "skipped": 0,
+                    }
+                ),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+    args = drv.arguments(
+        [
+            "run",
+            "--pane",
+            "w4:p1",
+            "--agent",
+            "adv-x",
+            "--batch",
+            "2",
+            "--max-batches",
+            "5",
+            "--cycle-ids",
+            "101,102,103,104",
+            "--root",
+            str(tmp_path),
+            "--submit-delay",
+            "0",
+            "--idle-required",
+            "0",
+            "--wait-timeout",
+            "1.0",
+            "--poll-seconds",
+            "0.01",
+        ]
+    )
+    rc = drv.ReportAdvisorDriver(args, runner=_runner).run()
+    assert rc == 0
+    assert applied_all == [101, 102, 103, 104]
+
+
 def test_parse_id_list_and_invalid_cli_args():
     drv = _load_driver()
     assert drv.parse_id_list(" 5, 2, 5 9 ") == [5, 2, 9]

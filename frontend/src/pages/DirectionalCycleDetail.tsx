@@ -154,12 +154,53 @@ function renderMarkdownBlocks(body: string): ReactNode[] {
   return nodes;
 }
 
+const REPORT_TAG_ORDER = [
+  'rise_driver',
+  'top_signal',
+  'fall_driver',
+  'crowd_pattern',
+] as const;
+
 const REPORT_TAG_KEY_LABELS: Record<string, string> = {
   rise_driver: '拉升驱动',
   top_signal: '见顶特征',
   fall_driver: '下跌驱动',
   crowd_pattern: '持仓结构',
 };
+
+function normalizeReportTagCodes(value: unknown): string[] {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed ? [trimmed] : [];
+  }
+  if (Array.isArray(value)) {
+    return value
+      .filter((item): item is string => typeof item === 'string')
+      .map(item => item.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function orderedReportTags(
+  tags: Record<string, string | string[] | null | undefined> | undefined,
+): Array<[string, string[]]> {
+  if (!tags || typeof tags !== 'object') return [];
+  const fixed = new Set<string>(REPORT_TAG_ORDER);
+  const extraKeys = Object.keys(tags)
+    .filter(k => !fixed.has(k))
+    .sort();
+  const orderedKeys = [...REPORT_TAG_ORDER, ...extraKeys];
+  const entries: Array<[string, string[]]> = [];
+  for (const key of orderedKeys) {
+    if (!Object.hasOwn(tags, key)) continue;
+    const codes = normalizeReportTagCodes(tags[key]);
+    if (codes.length > 0) {
+      entries.push([key, codes]);
+    }
+  }
+  return entries;
+}
 
 function formatEvidenceItem(item: string | V3ReportEvidence): string {
   if (typeof item === 'string') return item;
@@ -181,7 +222,14 @@ function formatAnomalyItem(item: string | V3ReportAnomaly): {
 }
 
 function renderPhaseCard(phase: V3ReportPhase, index: number) {
-  const heading = phase.label?.trim() || phase.title?.trim() || phase.id || `阶段 ${index + 1}`;
+  const idText = phase.id?.trim() || '';
+  const labelText = phase.label?.trim() || phase.title?.trim() || '';
+  const heading =
+    idText && labelText
+      ? labelText.startsWith(idText)
+        ? labelText
+        : `${idText} ${labelText}`
+      : labelText || idText || `阶段 ${index + 1}`;
   const timeRange =
     phase.start_bj && phase.end_bj
       ? `${phase.start_bj} → ${phase.end_bj}`
@@ -305,11 +353,7 @@ export function CycleReportPanel({ report }: { report: V3CycleReportResponse }) 
     renderMarkdownBlocks(fallbackMd.lead)
   ) : null;
 
-  const tagEntries = structured?.tags
-    ? Object.entries(structured.tags).filter(
-        (entry): entry is [string, string] => Boolean(entry[1] && entry[1].trim()),
-      )
-    : [];
+  const tagEntries = orderedReportTags(structured?.tags);
 
   if (!leadNode && sections.length === 0 && tagEntries.length === 0) return null;
 
@@ -370,12 +414,14 @@ export function CycleReportPanel({ report }: { report: V3CycleReportResponse }) 
       </div>
       {tagEntries.length > 0 && (
         <div className="cycle-report-tags" aria-label="周期标签">
-          {tagEntries.map(([tagKey, tagVal]) => (
+          {tagEntries.map(([tagKey, codes]) => (
             <span key={tagKey} className="cycle-report-tag">
               <span className="cycle-report-tag-k">
                 {REPORT_TAG_KEY_LABELS[tagKey] ?? tagKey}
               </span>
-              <strong>{structured?.tag_labels?.[tagVal] ?? tagVal}</strong>
+              <strong>
+                {codes.map(code => structured?.tag_labels?.[code] ?? code).join('、')}
+              </strong>
             </span>
           ))}
         </div>

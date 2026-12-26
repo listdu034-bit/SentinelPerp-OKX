@@ -536,10 +536,26 @@ class ReportAdvisorDriver:
 
         if self.args.submit_delay > 0:
             time.sleep(self.args.submit_delay)
-        sub = self.runner(build_submit_cmd(self.args.pane), None)
-        if sub.returncode != 0:
+        submitted = False
+        for attempt in range(1, 3):
+            sub = self.runner(build_submit_cmd(self.args.pane), None)
+            if sub.returncode == 0:
+                submitted = True
+                break
             err = (sub.stderr or "").strip()[:200]
-            _log(f"herdr alt+m failed pane={self.args.pane}: {err}")
+            _log(
+                f"herdr alt+m attempt={attempt} failed "
+                f"pane={self.args.pane}: {err}"
+            )
+            if attempt < 2 and self.args.submit_delay > 0:
+                time.sleep(min(2.0, self.args.submit_delay))
+        if not submitted:
+            _log(
+                f"submit key failed for pane={self.args.pane}; "
+                f"releasing ids={expected_ids}"
+            )
+            self._release(expected_ids)
+            return {"processed": 0, "written": 0, "lint_failed": [], "skipped": 0}
 
         expected_set = set(expected_ids)
         deadline = time.time() + self.args.wait_timeout
@@ -649,8 +665,6 @@ class ReportAdvisorDriver:
                 leftover = [cid for cid in batch_ids if cid in self.active_claimed]
                 if leftover:
                     self._release(leftover)
-                if cids is not None:
-                    break
             _log(
                 f"finished; total_written={total_written} "
                 f"total_lint_failed={total_lint_failed}"

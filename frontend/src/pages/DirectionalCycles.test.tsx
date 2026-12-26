@@ -452,7 +452,7 @@ it('renders open v3 cycle detail cleanly without 判错了 button', async () => 
   expect(mock.history.get.filter(r => r.url === '/library/v3/cycles/201/report')).toHaveLength(0);
 });
 
-it('renders structured collapsible 深度报告 from report JSON and supports markdown copy', async () => {
+it('renders structured collapsible 深度报告 from report JSON with array tags and supports markdown copy', async () => {
   mock.onGet('/library/v3/cycles/101').reply(200, detail);
   mock.onGet('/library/v3/cycles/101/bars').reply(200, bars1h);
   mock.onGet('/library/v3/cycles/101/report').reply(200, {
@@ -460,17 +460,22 @@ it('renders structured collapsible 深度报告 from report JSON and supports ma
     markdown: '# BICO 深度复盘\n\n放量逼空拉升 +116% 后高位回吐 60%。',
     report: {
       one_liner: '放量逼空拉升 +116% 后资金费转正、高位回吐 60%。',
+      // Deliberately shuffled key order + real backend array/scalar/empty shapes
       tags: {
-        rise_driver: 'short_squeeze',
-        top_signal: 'long_crowding_exhaustion',
+        crowd_pattern: 'whale_retail_diverge',
+        fall_driver: ['long_unwind'],
+        top_signal: [],
+        rise_driver: ['short_squeeze', 'active_chase_buy'],
       },
       tag_labels: {
         short_squeeze: '空头挤压',
-        long_crowding_exhaustion: '多头拥挤衰竭',
+        active_chase_buy: '主动追买',
+        long_unwind: '多头减仓',
+        whale_retail_diverge: '大户与全市场背离',
       },
       phases: [
         {
-          id: 'rise',
+          id: 'P1',
           label: '拉升阶段',
           start_bj: '12-10 08:00',
           end_bj: '12-13 08:00',
@@ -478,7 +483,7 @@ it('renders structured collapsible 深度报告 from report JSON and supports ma
           evidence: [{ label: 'delta', value: '+$320K' }, 'oi_coin +28%'],
         },
         {
-          id: 'fall',
+          id: 'P2',
           label: '下跌阶段',
           start_bj: '12-13 08:00',
           end_bj: '12-19 08:00',
@@ -499,8 +504,21 @@ it('renders structured collapsible 深度报告 from report JSON and supports ma
   const reportRegion = await screen.findByRole('region', { name: '深度报告' });
   expect(within(reportRegion).getByRole('heading', { name: '深度报告' })).toBeTruthy();
   expect(within(reportRegion).getByText(/gemini \(advisor-a agy\)/)).toBeTruthy();
-  expect(within(reportRegion).getByText('空头挤压')).toBeTruthy();
-  expect(within(reportRegion).getByText('多头拥挤衰竭')).toBeTruthy();
+
+  // Tags rendered in fixed semantic order; empty array top_signal omitted
+  const tagsBox = within(reportRegion).getByLabelText('周期标签');
+  const tagLabels = Array.from(tagsBox.querySelectorAll('.cycle-report-tag-k')).map(
+    el => el.textContent,
+  );
+  expect(tagLabels).toEqual(['拉升驱动', '下跌驱动', '持仓结构']);
+  expect(within(tagsBox).getByText('空头挤压、主动追买')).toBeTruthy();
+  expect(within(tagsBox).getByText('多头减仓')).toBeTruthy();
+  expect(within(tagsBox).getByText('大户与全市场背离')).toBeTruthy();
+  expect(within(tagsBox).queryByText('见顶特征')).toBeNull();
+
+  // Phase headings include phase id prefix
+  expect(within(reportRegion).getByText('P1 拉升阶段')).toBeTruthy();
+  expect(within(reportRegion).getByText('P2 下跌阶段')).toBeTruthy();
   expect(within(reportRegion).getByText(/放量逼空拉升 \+116%/)).toBeTruthy();
   expect(within(reportRegion).getByText(/oi_coin 同步抬升/)).toBeTruthy();
   expect(within(reportRegion).getByText('delta: +$320K')).toBeTruthy();
