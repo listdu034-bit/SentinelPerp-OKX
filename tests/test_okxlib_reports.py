@@ -803,13 +803,11 @@ def test_trial_audit_hard_gates_crowd_hypotheses_and_length():
     assert rep_mod.lint_report(pack_div, rep_div) == []
     rep_div["tags"]["crowd_pattern"] = "broad_consensus_long"
     assert any(
-        f["category"] == "tags_mismatch"
-        for f in rep_mod.lint_report(pack_div, rep_div)
+        f["category"] == "tags_mismatch" for f in rep_mod.lint_report(pack_div, rep_div)
     )
     rep_div["tags"]["crowd_pattern"] = "retail_fomo_chase"
     assert any(
-        f["category"] == "tags_mismatch"
-        for f in rep_mod.lint_report(pack_div, rep_div)
+        f["category"] == "tags_mismatch" for f in rep_mod.lint_report(pack_div, rep_div)
     )
 
     # 2) Level-gap-only case (account_ls 1.80->1.75, tpos 0.90->0.94): <10% move
@@ -868,8 +866,7 @@ def test_trial_audit_hard_gates_crowd_hypotheses_and_length():
         r_up = _valid_report_for_pack(pack_up)
         r_up["tags"]["crowd_pattern"] = bad_c
         assert any(
-            f["category"] == "tags_mismatch"
-            for f in rep_mod.lint_report(pack_up, r_up)
+            f["category"] == "tags_mismatch" for f in rep_mod.lint_report(pack_up, r_up)
         )
 
     # 4) Hypotheses hard gates: max 1, external/spot requires perp_flow_unexplained
