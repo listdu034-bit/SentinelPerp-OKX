@@ -1017,12 +1017,12 @@ def test_sql_strictly_schema_qualified_and_zero_public_writes():
 
     for name, sql in sql_blobs:
         assert not write_public_re.search(sql), f"{name} writes to public.*"
-        assert not unqualified_cycle_re.search(
-            sql
-        ), f"{name} has unqualified okxlib table"
-        assert not unqualified_market_re.search(
-            sql
-        ), f"{name} has unqualified public market table"
+        assert not unqualified_cycle_re.search(sql), (
+            f"{name} has unqualified okxlib table"
+        )
+        assert not unqualified_market_re.search(sql), (
+            f"{name} has unqualified public market table"
+        )
         assert "None" not in sql, f"{name} interpolated Python None into SQL"
 
     assert "WHEN c.rise_pct < 50 THEN '<50'" in v3_routes.STATS_SQL
