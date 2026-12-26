@@ -1,0 +1,485 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="5" failures="1" skipped="0" tests="10" time="121.208" timestamp="2026-12-26T14:49:59.456194+00:00" hostname="runnervmdxvd2"><testcase classname="tests.test_book_process_integration" name="test_289_symbols_two_sweeps_across_lease_loss" time="89.597" /><testcase classname="tests.test_cross_section_status_integration" name="test_unaligned_realtime_materialized_equivalence_and_revision_lag" time="26.939" /><testcase classname="tests.test_cross_section_status_integration" name="test_timescaledb_2172_watermark_contract" time="0.027" /><testcase classname="tests.test_cvd_invalidation_integration" name="test_day_boundary_raw_rollup_equivalence_revisions_and_race[False]" time="1.306" /><testcase classname="tests.test_cvd_invalidation_integration" name="test_day_boundary_raw_rollup_equivalence_revisions_and_race[True]" time="0.722"><failure message="asyncpg.exceptions._base.InterfaceError: cannot call Transaction.__aexit__(): the underlying connection is closed">self = &lt;backend.features.runtime.M2Runtime object at 0x7ff13f1721b0&gt;
+name = 'features'
+callback = &lt;function M2Runtime.feature_tick.&lt;locals&gt;.calculate at 0x7ff132158b80&gt;
+with_connection = False
+
+    async def _job(self, name, callback, *, with_connection=False):
+        if self.stopping:
+            return
+        task = asyncio.current_task()
+        self.running.add(task)
+        try:
+            # Transaction advisory locks release on cancellation/connection failure.
+            # Separate job keys permit a scan and a feature tick to run together.
+            # 420211 stays reserved for the removed embedding opportunity scan.
+            async with self.pool.acquire() as db:
+                async with db.transaction():
+                    key = {
+                        "features": 420210,
+                        "integrity": 420212,
+                        "pipeline_hours": 420213,
+                        "hourly": HOURLY_LOCK,
+                        "top_warning": TOP_WARNING_LOCK,
+                        "top_watch": TOP_WATCH_LOCK,
+                        "cycle_watch": CYCLE_WATCH_LOCK,
+                        "pick_slots": PICK_SLOTS_LOCK,
+                        "phase_hourly": PHASE_HOURLY_LOCK,
+                        "cycle_library": CYCLE_LIBRARY_LOCK,
+                        "case_anchors": CASE_ANCHORS_LOCK,
+                        "okxlib_cycles": OKXLIB_LOCK,
+                    }[name]
+                    if not await db.fetchval(
+                        "SELECT pg_try_advisory_xact_lock($1)", key
+                    ):
+                        return
+                    if with_connection:
+                        await callback(db)
+                    else:
+&gt;                       await callback()
+
+backend/features/runtime.py:204: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+backend/features/runtime.py:600: in calculate
+    async with self.pool.acquire() as db:
+               ^^^^^^^^^^^^^^^^^^^
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/pool.py:1182: in __aenter__
+    self.connection = await self.pool._acquire(self.timeout)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/pool.py:1014: in _acquire
+    return await _acquire_impl()
+           ^^^^^^^^^^^^^^^^^^^^^
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/pool.py:998: in _acquire_impl
+    proxy = await ch.acquire()  # type: PoolConnectionProxy
+            ^^^^^^^^^^^^^^^^^^
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/pool.py:189: in acquire
+    await self.connect()
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/pool.py:172: in connect
+    con = await self._pool._get_new_connection()
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/pool.py:655: in _get_new_connection
+    con = await self._connect(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connection.py:2498: in connect
+    return await connect_utils._connect(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1307: in _connect
+    raise last_error or exceptions.TargetServerAttributeNotMatched(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1278: in _connect
+    conn = await _connect_addr(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1092: in _connect_addr
+    return await __connect_addr(params, True, *args)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1162: in __connect_addr
+    tr, pr = await connector
+             ^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+protocol_factory = &lt;function __connect_addr.&lt;locals&gt;.&lt;lambda&gt; at 0x7ff13215b600&gt;
+host = '127.0.0.1', port = 55432
+loop = &lt;_UnixSelectorEventLoop running=False closed=False debug=False&gt;
+ssl_context = &lt;ssl.SSLContext object at 0x7ff13200a150&gt;, ssl_is_advisory = True
+retry = True
+
+    async def _create_ssl_connection(
+        # TODO: The return type is a specific combination of subclasses of
+        # asyncio.protocols.Protocol that we can't express. For now, having the
+        # return type be dependent on signature of the factory is an improvement
+        protocol_factory: Callable[[], _ProctolFactoryR],
+        host: str,
+        port: int,
+        *,
+        loop: asyncio.AbstractEventLoop,
+        ssl_context: ssl_module.SSLContext,
+        ssl_is_advisory: bool = False,
+        retry: bool = False,
+    ) -&gt; typing.Tuple[asyncio.Transport, _ProctolFactoryR]:
+    
+        tr, pr = await loop.create_connection(
+            lambda: TLSUpgradeProto(loop, host, port,
+                                    ssl_context, ssl_is_advisory),
+            host, port)
+    
+        tr.write(struct.pack('!ll', 8, _SSL_REQUEST_CODE))  # SSLRequest message.
+    
+        try:
+&gt;           do_ssl_upgrade = await pr.on_data
+                             ^^^^^^^^^^^^^^^^
+E           ConnectionError: unexpected connection_lost() call
+
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1004: ConnectionError
+
+During handling of the above exception, another exception occurred:
+
+cvd_db = (&lt;asyncpg.pool.Pool object at 0x7ff13227bed0&gt;, &lt;backend.storage.timescale_client.TimescaleClient object at 0x7ff12f523...hreshold_seconds=5.0, feed_lag_clear_seconds=1.0), datetime.datetime(2026, 12, 25, 0, 0, tzinfo=datetime.timezone.utc))
+race = True
+
+    @pytest.mark.parametrize("race", [False, True])
+    async def test_day_boundary_raw_rollup_equivalence_revisions_and_race(cvd_db, race):
+        pool, writer, settings, day = cvd_db
+        rng = random.Random(815)
+        symbols = ["CVDA-USDT-SWAP", "CVDB-USDT-SWAP", "CVDC-USDT-SWAP"]
+        catalog = dict(zip(symbols, [0.01, 1.0, 0.00001]))
+        start = day - timedelta(minutes=8)
+        times = [start + timedelta(minutes=i) for i in range(17)]
+        # Yesterday uses raw; today uses the transactionally maintained rollup.
+        await pool.execute(
+            "INSERT INTO cvd_rollup_ready(singleton,ready_from) VALUES(true,$1)", day
+        )
+        events = []
+        for symbol in symbols:
+            for i, stamp in enumerate(times):
+                volume = 0 if i % 4 == 0 else 1
+                if i % 5 != 0:
+                    await pool.execute(
+                        "INSERT INTO candles(time,symbol,receipt_timestamp,interval,"
+                        "open,high,low,close,volume) "
+                        "VALUES($1,$2,$1,'1m',100,100,100,100,$3)",
+                        stamp,
+                        symbol,
+                        volume,
+                    )
+                if i % 4 not in (0, 1):
+                    events.append(event(symbol, stamp, str(i), rng.choice(["buy", "sell"])))
+        await writer.insert_batch(events)
+        calculator = MarketFeatureCalculator(pool)
+        for symbol in symbols:
+            for stamp in times:
+                await calculator.calculate(symbol, stamp, catalog[symbol])
+        before = {
+            (r["symbol"], r["time"]): dict(r)
+            for r in await pool.fetch("SELECT * FROM market_features_1m")
+        }
+        runtime = runtime_for(pool, settings, catalog)
+        full_calls = {}
+        cvd_changes = {}
+        original_calculate = runtime.calculator.calculate
+        original_cvd = runtime._refresh_cvd_queue
+    
+        async def counted_calculate(symbol, stamp, size):
+            await original_calculate(symbol, stamp, size)
+            key = symbol, stamp
+            full_calls[key] = full_calls.get(key, 0) + 1
+    
+        injected = False
+    
+        async def counted_cvd(catalog, stats):
+            nonlocal injected
+            old = {
+                (r["symbol"], r["time"]): r["cvd"]
+                for r in await pool.fetch("SELECT symbol,time,cvd FROM market_features_1m")
+            }
+            await original_cvd(catalog, stats)
+            for r in await pool.fetch("SELECT symbol,time,cvd FROM market_features_1m"):
+                key = r["symbol"], r["time"]
+                if r["cvd"] != old[key]:
+                    cvd_changes[key] = cvd_changes.get(key, 0) + 1
+            # Exactly between CVD phase and full recompute of the dirty minute.
+            if race and not injected:
+                injected = True
+                await writer.insert_batch([event(symbols[0], times[3], "race")])
+                assert await pool.fetchval("SELECT count(*) FROM feature_cvd_invalidations")
+    
+        runtime.calculator.calculate = counted_calculate
+        runtime._refresh_cvd_queue = counted_cvd
+        late = [
+            event(s, times[index], "late-" + str(index), rng.choice(["buy", "sell"]))
+            for s in symbols
+            for index in (3, 11)
+        ]
+        await writer.insert_batch(late)
+&gt;       await drain(runtime, pool)
+
+tests/test_cvd_invalidation_integration.py:199: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/test_cvd_invalidation_integration.py:119: in drain
+    await runtime.feature_tick()
+backend/features/runtime.py:638: in feature_tick
+    await self._job("features", calculate)
+backend/features/runtime.py:182: in _job
+    async with db.transaction():
+               ^^^^^^^^^^^^^^^^
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/transaction.py:72: in __aexit__
+    self._check_conn_validity('__aexit__')
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = &lt;asyncpg.Transaction state:started 0x7ff132198890&gt;
+meth_name = '__aexit__'
+
+    def _check_conn_validity(self, meth_name):
+        con_release_ctr = self._connection._pool_release_ctr
+        if con_release_ctr != self._con_release_ctr:
+            raise exceptions.InterfaceError(
+                'cannot call {}.{}(): '
+                'the underlying connection has been released back '
+                'to the pool'.format(self.__class__.__name__, meth_name))
+    
+        if self._connection.is_closed():
+&gt;           raise exceptions.InterfaceError(
+                'cannot call {}.{}(): '
+                'the underlying connection is closed'.format(
+                    self.__class__.__name__, meth_name))
+E           asyncpg.exceptions._base.InterfaceError: cannot call Transaction.__aexit__(): the underlying connection is closed
+
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connresource.py:41: InterfaceError</failure></testcase><testcase classname="tests.test_cvd_invalidation_integration" name="test_day_boundary_raw_rollup_equivalence_revisions_and_race[True]" time="0.001"><error message="failed on teardown with &quot;asyncpg.exceptions._base.InterfaceError: connection is closed&quot;">@pytest.fixture
+    async def cvd_db():
+        url = os.environ["TEST_DATABASE_URL"]
+        schema = "cvd_dirty_" + uuid4().hex
+        owner = await asyncpg.connect(url)
+        await owner.execute(f'CREATE SCHEMA "{schema}"')
+        tables = (
+            "trades",
+            "candles",
+            "market_features_1m",
+            "trade_notional_1m",
+            "trade_repaired_minutes",
+            "cvd_rollup_ready",
+            "feature_invalidations",
+            "feature_invalidations_recent",
+            "basis_feature_invalidations",
+            "liquidation_feature_invalidations",
+            "quality_logs",
+            "open_interest",
+            "funding_rates",
+            "orderbook_snapshots",
+            "liquidations",
+            "long_short_ratios",
+            "mark_index_candles",
+            "mark_index_candle_revisions",
+        )
+        for table in tables:
+            await owner.execute(
+                f'CREATE TABLE "{schema}".{table} (LIKE public.{table} INCLUDING ALL)'
+            )
+        pool = await asyncpg.create_pool(
+            url, min_size=1, max_size=6, server_settings={"search_path": schema + ",public"}
+        )
+        await pool.execute(Path("scripts/migrate_cvd_invalidation.sql").read_text())
+        settings = Settings(
+            _env_file=None,
+            feature_cvd_markers_per_tick=300,
+            feature_cvd_tick_budget_seconds=5,
+            feature_concurrency=1,
+            feature_max_calculations_per_tick=10000,
+        )
+        writer = TimescaleClient(settings)
+        writer.pool = pool
+        day = datetime.now(timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        ) - timedelta(days=1)
+        try:
+            yield pool, writer, settings, day
+        finally:
+            await pool.close()
+&gt;           await owner.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+tests/test_cvd_invalidation_integration.py:78: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+ci/pytest_artifacts.py:41: in wrapped
+    return await original(self, query, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connection.py:370: in execute
+    self._check_open()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = &lt;asyncpg.connection.Connection object at 0x7ff1323dfe50&gt;
+
+    def _check_open(self):
+        if self.is_closed():
+&gt;           raise exceptions.InterfaceError('connection is closed')
+E           asyncpg.exceptions._base.InterfaceError: connection is closed
+
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connection.py:1631: InterfaceError</error></testcase><testcase classname="tests.test_cvd_invalidation_integration" name="test_one_late_trade_updates_600_followers_with_one_statement" time="0.003"><error message="failed on setup with &quot;ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 55432)&quot;">@pytest.fixture
+    async def cvd_db():
+        url = os.environ["TEST_DATABASE_URL"]
+        schema = "cvd_dirty_" + uuid4().hex
+&gt;       owner = await asyncpg.connect(url)
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_cvd_invalidation_integration.py:32: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connection.py:2498: in connect
+    return await connect_utils._connect(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1307: in _connect
+    raise last_error or exceptions.TargetServerAttributeNotMatched(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1278: in _connect
+    conn = await _connect_addr(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1092: in _connect_addr
+    return await __connect_addr(params, True, *args)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1162: in __connect_addr
+    tr, pr = await connector
+             ^^^^^^^^^^^^^^^
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:996: in _create_ssl_connection
+    tr, pr = await loop.create_connection(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/base_events.py:1132: in create_connection
+    raise exceptions[0]
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/base_events.py:1107: in create_connection
+    sock = await self._connect_sock(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/base_events.py:1010: in _connect_sock
+    await self.sock_connect(sock, address)
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/selector_events.py:651: in sock_connect
+    return await fut
+           ^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = &lt;_UnixSelectorEventLoop running=False closed=False debug=False&gt;
+fut = None, sock = &lt;socket.socket [closed] fd=-1, family=2, type=1, proto=6&gt;
+address = ('127.0.0.1', 55432)
+
+    def _sock_connect_cb(self, fut, sock, address):
+        if fut.done():
+            return
+    
+        try:
+            err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            if err != 0:
+                # Jump to any except clause below.
+&gt;               raise OSError(err, f'Connect call failed {address}')
+E               ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 55432)
+
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/selector_events.py:691: ConnectionRefusedError</error></testcase><testcase classname="tests.test_cvd_invalidation_integration" name="test_generation_change_mid_update_keeps_marker_and_prefix_cas" time="0.002"><error message="failed on setup with &quot;ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 55432)&quot;">@pytest.fixture
+    async def cvd_db():
+        url = os.environ["TEST_DATABASE_URL"]
+        schema = "cvd_dirty_" + uuid4().hex
+&gt;       owner = await asyncpg.connect(url)
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_cvd_invalidation_integration.py:32: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connection.py:2498: in connect
+    return await connect_utils._connect(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1307: in _connect
+    raise last_error or exceptions.TargetServerAttributeNotMatched(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1278: in _connect
+    conn = await _connect_addr(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1092: in _connect_addr
+    return await __connect_addr(params, True, *args)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1162: in __connect_addr
+    tr, pr = await connector
+             ^^^^^^^^^^^^^^^
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:996: in _create_ssl_connection
+    tr, pr = await loop.create_connection(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/base_events.py:1132: in create_connection
+    raise exceptions[0]
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/base_events.py:1107: in create_connection
+    sock = await self._connect_sock(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/base_events.py:1010: in _connect_sock
+    await self.sock_connect(sock, address)
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/selector_events.py:651: in sock_connect
+    return await fut
+           ^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = &lt;_UnixSelectorEventLoop running=False closed=False debug=False&gt;
+fut = None, sock = &lt;socket.socket [closed] fd=-1, family=2, type=1, proto=6&gt;
+address = ('127.0.0.1', 55432)
+
+    def _sock_connect_cb(self, fut, sock, address):
+        if fut.done():
+            return
+    
+        try:
+            err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            if err != 0:
+                # Jump to any except clause below.
+&gt;               raise OSError(err, f'Connect call failed {address}')
+E               ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 55432)
+
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/selector_events.py:691: ConnectionRefusedError</error></testcase><testcase classname="tests.test_cvd_invalidation_integration" name="test_migration_idempotence_utc_constraint_and_lossless_rollback" time="0.002"><error message="failed on setup with &quot;ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 55432)&quot;">@pytest.fixture
+    async def cvd_db():
+        url = os.environ["TEST_DATABASE_URL"]
+        schema = "cvd_dirty_" + uuid4().hex
+&gt;       owner = await asyncpg.connect(url)
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_cvd_invalidation_integration.py:32: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connection.py:2498: in connect
+    return await connect_utils._connect(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1307: in _connect
+    raise last_error or exceptions.TargetServerAttributeNotMatched(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1278: in _connect
+    conn = await _connect_addr(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1092: in _connect_addr
+    return await __connect_addr(params, True, *args)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1162: in __connect_addr
+    tr, pr = await connector
+             ^^^^^^^^^^^^^^^
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:996: in _create_ssl_connection
+    tr, pr = await loop.create_connection(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/base_events.py:1132: in create_connection
+    raise exceptions[0]
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/base_events.py:1107: in create_connection
+    sock = await self._connect_sock(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/base_events.py:1010: in _connect_sock
+    await self.sock_connect(sock, address)
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/selector_events.py:651: in sock_connect
+    return await fut
+           ^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = &lt;_UnixSelectorEventLoop running=False closed=False debug=False&gt;
+fut = None, sock = &lt;socket.socket [closed] fd=-1, family=2, type=1, proto=6&gt;
+address = ('127.0.0.1', 55432)
+
+    def _sock_connect_cb(self, fut, sock, address):
+        if fut.done():
+            return
+    
+        try:
+            err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            if err != 0:
+                # Jump to any except clause below.
+&gt;               raise OSError(err, f'Connect call failed {address}')
+E               ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 55432)
+
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/selector_events.py:691: ConnectionRefusedError</error></testcase><testcase classname="tests.test_cvd_invalidation_integration" name="test_regenerating_old_day_cannot_starve_new_day" time="0.002"><error message="failed on setup with &quot;ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 55432)&quot;">@pytest.fixture
+    async def cvd_db():
+        url = os.environ["TEST_DATABASE_URL"]
+        schema = "cvd_dirty_" + uuid4().hex
+&gt;       owner = await asyncpg.connect(url)
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_cvd_invalidation_integration.py:32: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connection.py:2498: in connect
+    return await connect_utils._connect(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1307: in _connect
+    raise last_error or exceptions.TargetServerAttributeNotMatched(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1278: in _connect
+    conn = await _connect_addr(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1092: in _connect_addr
+    return await __connect_addr(params, True, *args)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:1162: in __connect_addr
+    tr, pr = await connector
+             ^^^^^^^^^^^^^^^
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/site-packages/asyncpg/connect_utils.py:996: in _create_ssl_connection
+    tr, pr = await loop.create_connection(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/base_events.py:1132: in create_connection
+    raise exceptions[0]
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/base_events.py:1107: in create_connection
+    sock = await self._connect_sock(
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/base_events.py:1010: in _connect_sock
+    await self.sock_connect(sock, address)
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/selector_events.py:651: in sock_connect
+    return await fut
+           ^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = &lt;_UnixSelectorEventLoop running=False closed=False debug=False&gt;
+fut = None, sock = &lt;socket.socket [closed] fd=-1, family=2, type=1, proto=6&gt;
+address = ('127.0.0.1', 55432)
+
+    def _sock_connect_cb(self, fut, sock, address):
+        if fut.done():
+            return
+    
+        try:
+            err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            if err != 0:
+                # Jump to any except clause below.
+&gt;               raise OSError(err, f'Connect call failed {address}')
+E               ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 55432)
+
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/selector_events.py:691: ConnectionRefusedError</error></testcase></testsuite></testsuites>
