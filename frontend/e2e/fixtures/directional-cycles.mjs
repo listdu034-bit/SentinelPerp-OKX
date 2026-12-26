@@ -719,3 +719,102 @@ export const directionalV3Bars = {
     short_liq_usd: directionalV3Detail.hourly.map(b => b.short_liq_usd),
   },
 };
+
+export const directionalV3Report = {
+  status: 'passed',
+  writer_model: 'gemini (advisor-a agy)',
+  updated_at: stamp(low + 26),
+  report: {
+    one_liner:
+      'BICO 放量起爆叠加空头强平将价格推高 +116%，顶部资金费升至 +0.074% 出现多头拥挤，随后 6 天减仓回吐 60%。',
+    tags: {
+      rise_driver: ['short_squeeze', 'active_chase_buy'],
+      top_signal: ['long_crowding_exhaustion'],
+      fall_driver: ['long_unwind'],
+      crowd_pattern: 'whale_retail_diverge',
+    },
+    tag_labels: {
+      short_squeeze: '空头挤压',
+      active_chase_buy: '主动追买',
+      long_crowding_exhaustion: '多头拥挤衰竭',
+      long_unwind: '多头减仓',
+      whale_retail_diverge: '大户与全市场背离',
+    },
+    phases: [
+      {
+        id: 'P1',
+        label: '蓄势',
+        start_bj: '11-04 20:00',
+        end_bj: '11-11 20:00',
+        driver:
+          '横盘期间 oi_coin 温和抬升 +12%，大户持仓比从 1.12 升至 1.27，全市场账户多空比 0.91→0.97 仍偏空，小时成交维持 $82K。',
+        evidence: ['oi_coin +12%', 'vol $82K/h', 'top_position_ls 1.12→1.27'],
+      },
+      {
+        id: 'P2',
+        label: '起爆',
+        start_bj: '11-11 20:00',
+        end_bj: '11-12 10:00',
+        driver:
+          '主动买盘放量（买卖比 1.52，成交放大至蓄势 6.22 倍）叠加空头强平 $26K 推高价格 +31.9%，oi_coin 续增 +25%。',
+        evidence: ['vol 6.22x', 'buy/sell 1.52', 'short_liq $26K (下界)'],
+      },
+      {
+        id: 'P3',
+        label: '拉升',
+        start_bj: '11-12 10:00',
+        end_bj: '11-14 19:00',
+        driver:
+          '价格续涨 +61.8%，oi_coin 累增 +47%，空头强平 $48.5K；大户持仓比由 1.55 回落至 1.24 而全市场账户多空比升至 1.45，结构转分化。',
+        evidence: ['oi_coin +47%', 'short_liq $48.5K', 'funding +0.041%'],
+      },
+      {
+        id: 'P4',
+        label: '见顶',
+        start_bj: '11-14 19:00',
+        end_bj: '11-14 21:00',
+        driver:
+          '成交扩至 14.76 倍但买卖比跌破 1（0.91），oi_coin 掉头 -10%，资金费达 +0.074% 远高于 OKX 0.01% 中性档且基差转负至 -1.2 bps。',
+        evidence: ['oi_coin -10%', 'funding +0.074%', 'basis -1.2 bps'],
+      },
+      {
+        id: 'P5',
+        label: '下跌',
+        start_bj: '11-14 21:00',
+        end_bj: '11-20 20:00',
+        driver:
+          '持续减仓主导回落（oi_coin -57%，买卖比 0.79），多头强平累计 $95K，基差走深至 -9.9 bps，全市场多空比回落至 0.86。',
+        evidence: ['oi_coin -57%', 'long_liq $95K (下界)', 'basis -9.9 bps'],
+      },
+    ],
+    anomalies: [
+      {
+        metric: 'volume_x_pre',
+        summary: '见顶 2 小时成交额达蓄势期 14.76 倍，位于库内高位分位。',
+      },
+    ],
+    hypotheses: [],
+    post_end_state:
+      '截至 11-20 20:00（周期结束），价格回到 0.0976 附近，资金费回归 -0.009%，oi_coin 较顶部回落 57%。',
+    data_gaps_note:
+      '本周期发生在 12-06 之前，OKX 强平推送存在延迟与限速，所有强平金额均为强下界（liq_lower_bound_strong）；11-08 20:33 北京时间前无 10bps 盘口深度数据；12-13 前大户持仓比取自小时回填基线。',
+  },
+  markdown: [
+    '# BICO-USDT-SWAP 深度复盘',
+    '',
+    'BICO 放量起爆叠加空头强平将价格推高 +116%，顶部资金费升至 +0.074% 出现多头拥挤，随后 6 天减仓回吐 60%。',
+    '',
+    '## 阶段拆解',
+    '- **P1 蓄势**（11-04 20:00 → 11-11 20:00）：oi_coin +12%，大户持仓比 1.12→1.27。',
+    '- **P2 起爆**（11-11 20:00 → 11-12 10:00）：成交 6.22x，空头强平 $26K（下界）。',
+    '- **P3 拉升**（11-12 10:00 → 11-14 19:00）：oi_coin +47%，大户与全市场多空结构分化。',
+    '- **P4 见顶**（11-14 19:00 → 11-14 21:00）：资金费 +0.074%，oi_coin -10%，基差 -1.2 bps。',
+    '- **P5 下跌**（11-14 21:00 → 11-20 20:00）：oi_coin -57%，多头强平 $95K（下界）。',
+    '',
+    '## 结束后状态',
+    '截至 11-20 20:00，价格回到 0.0976 附近，资金费回归 -0.009%。',
+    '',
+    '## 数据缺口',
+    '12-06 前强平为强下界（liq_lower_bound_strong）；11-08 20:33 前无盘口深度；12-13 前大户持仓比取自小时基线。',
+  ].join('\n'),
+};
