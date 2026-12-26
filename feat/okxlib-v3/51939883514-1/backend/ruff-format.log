@@ -1,0 +1,67 @@
+unformatted: File would be reformatted
+    --> backend/library/okx_review.py:76:1
+     |
+75   |
+76   +
+77   | log = logging.getLogger(__name__)
+--------------------------------------------------------------------------------
+1139 |     has_non_wick_start = any(
+     -         p.kind == "L" and not p.is_wick and lo_bound <= p.time < top_at
+     -         for p in pivots
+1140 +         p.kind == "L" and not p.is_wick and lo_bound <= p.time < top_at for p in pivots
+1141 |     )
+--------------------------------------------------------------------------------
+1145 |     candidates = [
+     -         b
+     -         for b in near_bars
+     -         if lo_bound <= b[0] < top_at and not _is_lower_wick(b)
+1146 +         b for b in near_bars if lo_bound <= b[0] < top_at and not _is_lower_wick(b)
+1147 |     ]
+--------------------------------------------------------------------------------
+1482 |         min_close_in_fall = min(b[4] for b in fall_bars)
+     -         close_rise = (
+     -             (max_close_to_top / start_close - 1.0) if start_close > 0 else 0.0
+     -         )
+1483 +         close_rise = (max_close_to_top / start_close - 1.0) if start_close > 0 else 0.0
+1484 |         if close_rise < MIN_RISE_RATIO:
+--------------------------------------------------------------------------------
+2240 |         new_low_p = (
+     -             float(target["low_price"])
+     -             if target["low_price"] is not None
+     -             else new_top_p
+2241 +             float(target["low_price"]) if target["low_price"] is not None else new_top_p
+2242 |         )
+     |
+
+unformatted: File would be reformatted
+   --> tests/test_okxlib_detector.py:478:10
+    |
+477 |         "high=EXCLUDED.high, low=EXCLUDED.low, close=EXCLUDED.close",
+    -         [
+    -             (symbol, b["hour"], b["open"], b["high"], b["low"], b["close"])
+    -             for b in bars
+    -         ],
+478 +         [(symbol, b["hour"], b["open"], b["high"], b["low"], b["close"]) for b in bars],
+479 |     )
+    |
+
+unformatted: File would be reformatted
+    --> tests/test_okxlib_review.py:1020:48
+     |
+1019 |         assert not write_public_re.search(sql), f"{name} writes to public.*"
+     -         assert not unqualified_cycle_re.search(
+     -             sql
+     -         ), f"{name} has unqualified okxlib table"
+     -         assert not unqualified_market_re.search(
+     -             sql
+     -         ), f"{name} has unqualified public market table"
+1020 +         assert not unqualified_cycle_re.search(sql), (
+1021 +             f"{name} has unqualified okxlib table"
+1022 +         )
+1023 +         assert not unqualified_market_re.search(sql), (
+1024 +             f"{name} has unqualified public market table"
+1025 +         )
+1026 |         assert "None" not in sql, f"{name} interpolated Python None into SQL"
+     |
+
+3 files would be reformatted, 320 files already formatted
