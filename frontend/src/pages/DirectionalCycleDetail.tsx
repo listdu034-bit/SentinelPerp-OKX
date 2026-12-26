@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Fragment, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useParams } from 'react-router-dom';
 import { m2Http } from '../m2';
@@ -8,12 +8,14 @@ import {
   coin,
   duration,
   number,
+  parseReportMarkdown,
   percent,
   phases,
   type Phase,
   type V3BarTf,
   type V3CycleBarsResponse,
   type V3CycleDetail,
+  type V3CycleReportResponse,
   type V3FeedbackResponse,
 } from '../signal/directionalCycles';
 import { libraryGet } from '../signal/library';
@@ -40,6 +42,194 @@ const columns = [
   '买卖比',
   'OBI',
 ];
+
+function renderInlineMarkdown(text: string): ReactNode[] {
+  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return tokens.map((token, idx) => {
+    if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
+      return <strong key={idx}>{token.slice(2, -2)}</strong>;
+    }
+    if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
+      return <code key={idx}>{token.slice(1, -1)}</code>;
+    }
+    return <Fragment key={idx}>{token}</Fragment>;
+  });
+}
+
+function renderMarkdownBlocks(body: string): ReactNode[] {
+  const lines = body.split('\n');
+  const nodes: ReactNode[] = [];
+  let para: string[] = [];
+  let listItems: string[] = [];
+  let listOrdered = false;
+  let quoteLines: string[] = [];
+  let keyIdx = 0;
+
+  const flushPara = () => {
+    if (!para.length) return;
+    nodes.push(
+      <p key={`p-${keyIdx++}`}>{renderInlineMarkdown(para.join('\n'))}</p>,
+    );
+    para = [];
+  };
+  const flushList = () => {
+    if (!listItems.length) return;
+    const Tag = listOrdered ? 'ol' : 'ul';
+    nodes.push(
+      <Tag key={`l-${keyIdx++}`} className="cycle-report-list">
+        {listItems.map((item, i) => (
+          <li key={i}>{renderInlineMarkdown(item)}</li>
+        ))}
+      </Tag>,
+    );
+    listItems = [];
+  };
+  const flushQuote = () => {
+    if (!quoteLines.length) return;
+    nodes.push(
+      <blockquote key={`q-${keyIdx++}`} className="cycle-report-quote">
+        {renderInlineMarkdown(quoteLines.join('\n'))}
+      </blockquote>,
+    );
+    quoteLines = [];
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      flushPara();
+      flushList();
+      flushQuote();
+      continue;
+    }
+    const subMatch = /^#{3,4}\s+(.+)$/.exec(line);
+    if (subMatch) {
+      flushPara();
+      flushList();
+      flushQuote();
+      nodes.push(
+        <h4 key={`h-${keyIdx++}`} className="cycle-report-subheading">
+          {renderInlineMarkdown(subMatch[1].trim())}
+        </h4>,
+      );
+      continue;
+    }
+    const ulMatch = /^[-*]\s+(.+)$/.exec(line);
+    if (ulMatch) {
+      flushPara();
+      flushQuote();
+      if (listItems.length && listOrdered) flushList();
+      listOrdered = false;
+      listItems.push(ulMatch[1]);
+      continue;
+    }
+    const olMatch = /^\d+\.\s+(.+)$/.exec(line);
+    if (olMatch) {
+      flushPara();
+      flushQuote();
+      if (listItems.length && !listOrdered) flushList();
+      listOrdered = true;
+      listItems.push(olMatch[1]);
+      continue;
+    }
+    const qMatch = /^>\s?(.*)$/.exec(line);
+    if (qMatch) {
+      flushPara();
+      flushList();
+      quoteLines.push(qMatch[1]);
+      continue;
+    }
+    flushList();
+    flushQuote();
+    para.push(line);
+  }
+  flushPara();
+  flushList();
+  flushQuote();
+  return nodes;
+}
+
+export function CycleReportPanel({ report }: { report: V3CycleReportResponse }) {
+  const parsed = parseReportMarkdown(report.markdown);
+  const [collapsed, setCollapsed] = useState<Record<number, boolean>>({});
+  if (!parsed.lead && parsed.sections.length === 0) return null;
+
+  const allCollapsed =
+    parsed.sections.length > 0 &&
+    parsed.sections.every((_, index) => Boolean(collapsed[index]));
+
+  const toggleAll = () => {
+    const next: Record<number, boolean> = {};
+    parsed.sections.forEach((_, index) => {
+      next[index] = !allCollapsed;
+    });
+    setCollapsed(next);
+  };
+
+  return (
+    <section className="sg-panel cycle-panel cycle-report-panel" aria-label="深度报告">
+      <div className="cycle-report-head">
+        <div className="cycle-report-title-group">
+          <h2>深度报告</h2>
+          {parsed.title && <span className="cycle-report-doc-title">{parsed.title}</span>}
+        </div>
+        <div className="cycle-report-head-right">
+          <span className="cycle-report-meta">
+            时间均为北京时间 · 持仓按币数（oi_coin）计
+            {report.writer_model ? ` · ${report.writer_model}` : ''}
+            {report.updated_at ? ` · ${localMinute(report.updated_at)}` : ''}
+          </span>
+          {parsed.sections.length > 1 && (
+            <button
+              className="sg-button cycle-report-all-btn"
+              type="button"
+              onClick={toggleAll}
+            >
+              {allCollapsed ? '全部展开' : '全部收起'}
+            </button>
+          )}
+        </div>
+      </div>
+      {parsed.lead && (
+        <div className="cycle-report-lead">{renderMarkdownBlocks(parsed.lead)}</div>
+      )}
+      {parsed.sections.length > 0 && (
+        <div className="cycle-report-sections">
+          {parsed.sections.map((section, index) => {
+            const isOpen = !collapsed[index];
+            const bodyId = `cycle-report-sec-${index}`;
+            return (
+              <article
+                key={`${section.title}-${index}`}
+                className={`cycle-report-section${isOpen ? ' is-open' : ''}`}
+              >
+                <button
+                  type="button"
+                  className="cycle-report-toggle"
+                  aria-expanded={isOpen}
+                  aria-controls={bodyId}
+                  onClick={() =>
+                    setCollapsed(prev => ({ ...prev, [index]: !prev[index] }))
+                  }
+                >
+                  <span className="cycle-report-chevron" aria-hidden="true">
+                    {isOpen ? '▾' : '▸'}
+                  </span>
+                  <span className="cycle-report-sec-title">{section.title}</span>
+                </button>
+                {isOpen && (
+                  <div id={bodyId} className="cycle-report-body">
+                    {renderMarkdownBlocks(section.body)}
+                  </div>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
 
 export function CycleProfile({ cycle }: { cycle: V3CycleDetail }) {
   return (
@@ -107,6 +297,21 @@ export default function DirectionalCycleDetail() {
     queryKey: ['library', 'v3', 'cycle-bars', id, tf],
     queryFn: ({ signal }) => libraryGet<V3CycleBarsResponse>(`${path}/bars`, signal, { tf }),
     enabled: Boolean(query.data),
+  });
+  const reportQuery = useQuery<V3CycleReportResponse | null>({
+    queryKey: ['library', 'v3', 'cycle-report', id],
+    queryFn: async ({ signal }) => {
+      try {
+        const data = await libraryGet<V3CycleReportResponse>(`${path}/report`, signal);
+        return data && data.status === 'passed' && data.markdown?.trim() ? data : null;
+      } catch (err) {
+        const status = (err as { response?: { status?: number } })?.response?.status;
+        if (status === 404) return null;
+        throw err;
+      }
+    },
+    enabled: query.data?.status === 'complete',
+    retry: false,
   });
   const feedback = useMutation({
     mutationFn: (payload: { note: string | null }) =>
@@ -256,6 +461,7 @@ export default function DirectionalCycleDetail() {
             onTfChange={setTf}
             barsLoading={barsQuery.isPending}
           />
+          {reportQuery.data && <CycleReportPanel key={id} report={reportQuery.data} />}
           <CycleProfile cycle={cycle} />
         </>
       )}

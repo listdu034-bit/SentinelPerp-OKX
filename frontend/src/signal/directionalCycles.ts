@@ -521,6 +521,70 @@ export interface V3FeedbackResponse {
   updated: boolean;
 }
 
+export interface V3CycleReportResponse {
+  status: 'passed';
+  markdown: string;
+  report?: Record<string, unknown> | null;
+  writer_model: string | null;
+  updated_at: string | null;
+}
+
+export interface ParsedReportSection {
+  title: string;
+  body: string;
+}
+
+export interface ParsedReportMarkdown {
+  title: string | null;
+  lead: string;
+  sections: ParsedReportSection[];
+}
+
+export function parseReportMarkdown(markdown: string): ParsedReportMarkdown {
+  const normalized = markdown.replace(/\r\n/g, '\n').trim();
+  if (!normalized) {
+    return { title: null, lead: '', sections: [] };
+  }
+  const lines = normalized.split('\n');
+  let title: string | null = null;
+  let startIndex = 0;
+  if (lines[0].startsWith('# ')) {
+    title = lines[0].slice(2).trim() || null;
+    startIndex = 1;
+  }
+
+  const rest = lines.slice(startIndex);
+  const hasH2 = rest.some(line => /^##\s+/.test(line));
+  const headingPattern = hasH2 ? /^##\s+(.+)$/ : /^###\s+(.+)$/;
+
+  const leadLines: string[] = [];
+  const sections: ParsedReportSection[] = [];
+  let current: { title: string; lines: string[] } | null = null;
+
+  for (const line of rest) {
+    const match = headingPattern.exec(line);
+    if (match) {
+      if (current) {
+        sections.push({ title: current.title, body: current.lines.join('\n').trim() });
+      }
+      current = { title: match[1].trim(), lines: [] };
+    } else if (current) {
+      current.lines.push(line);
+    } else {
+      leadLines.push(line);
+    }
+  }
+  if (current) {
+    sections.push({ title: current.title, body: current.lines.join('\n').trim() });
+  }
+
+  const lead = leadLines.join('\n').trim();
+  if (sections.length === 0 && lead) {
+    return { title, lead: '', sections: [{ title: '复盘正文', body: lead }] };
+  }
+  return { title, lead, sections };
+}
+
 export function normalizeV3SymbolQuery(raw: string): string | undefined {
   const trimmed = raw.trim().toUpperCase().slice(0, 100);
   if (!trimmed) return undefined;

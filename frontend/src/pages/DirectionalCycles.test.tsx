@@ -448,6 +448,67 @@ it('renders open v3 cycle detail cleanly without 判错了 button', async () => 
   await screen.findByRole('heading', { name: 'BICO：涨 116%（进行中）' });
   expect(screen.queryByRole('button', { name: '判错了' })).toBeNull();
   expect(screen.getByText('周期进行中，完成后进入 AI 审核。')).toBeTruthy();
+  expect(screen.queryByRole('region', { name: '深度报告' })).toBeNull();
+  expect(mock.history.get.filter(r => r.url === '/library/v3/cycles/201/report')).toHaveLength(0);
+});
+
+it('renders collapsible 深度报告 section when /library/v3/cycles/{id}/report returns 200', async () => {
+  mock.onGet('/library/v3/cycles/101').reply(200, detail);
+  mock.onGet('/library/v3/cycles/101/bars').reply(200, bars1h);
+  mock.onGet('/library/v3/cycles/101/report').reply(200, {
+    status: 'passed',
+    markdown: [
+      '# BICO 深度复盘',
+      '',
+      '放量逼空拉升 **+116%** 后资金费转正、高位回吐 60%。',
+      '',
+      '## 拉升阶段',
+      '- 主动买盘 delta `+$320K`，oi_coin 同步抬升。',
+      '- 空头强平占成交额 8%。',
+      '',
+      '## 数据缺口',
+      '12-06 前清算存在约 11% 延迟，作为下界参考。',
+    ].join('\n'),
+    report: { one_liner: '放量逼空拉升 +116% 后高位回吐 60%。' },
+    writer_model: 'gemini (advisor-a agy)',
+    updated_at: '2026-12-26T06:30:00Z',
+  });
+
+  mountDetail('101');
+  const reportRegion = await screen.findByRole('region', { name: '深度报告' });
+  expect(within(reportRegion).getByRole('heading', { name: '深度报告' })).toBeTruthy();
+  expect(within(reportRegion).getByText(/gemini \(advisor-a agy\)/)).toBeTruthy();
+  expect(within(reportRegion).getByText(/\+116%/)).toBeTruthy();
+  expect(within(reportRegion).getByText(/oi_coin 同步抬升/)).toBeTruthy();
+  expect(within(reportRegion).getByText(/12-06 前清算存在约 11% 延迟/)).toBeTruthy();
+
+  // Collapse a single section
+  const riseToggle = within(reportRegion).getByRole('button', { name: /拉升阶段/ });
+  expect(riseToggle.getAttribute('aria-expanded')).toBe('true');
+  fireEvent.click(riseToggle);
+  expect(riseToggle.getAttribute('aria-expanded')).toBe('false');
+  expect(within(reportRegion).queryByText(/oi_coin 同步抬升/)).toBeNull();
+
+  // Collapse all then expand all
+  fireEvent.click(within(reportRegion).getByRole('button', { name: '全部收起' }));
+  expect(within(reportRegion).queryByText(/12-06 前清算存在约 11% 延迟/)).toBeNull();
+  fireEvent.click(within(reportRegion).getByRole('button', { name: '全部展开' }));
+  expect(within(reportRegion).getByText(/oi_coin 同步抬升/)).toBeTruthy();
+  expect(within(reportRegion).getByText(/12-06 前清算存在约 11% 延迟/)).toBeTruthy();
+});
+
+it('renders nothing when /library/v3/cycles/{id}/report returns 404', async () => {
+  mock.onGet('/library/v3/cycles/101').reply(200, detail);
+  mock.onGet('/library/v3/cycles/101/bars').reply(200, bars1h);
+  mock.onGet('/library/v3/cycles/101/report').reply(404, { detail: 'Report not found' });
+
+  mountDetail('101');
+  await screen.findByRole('heading', { name: 'BICO：涨 116% → 跌 60%，9 天' });
+  await waitFor(() =>
+    expect(mock.history.get.filter(r => r.url === '/library/v3/cycles/101/report')).toHaveLength(1),
+  );
+  expect(screen.queryByRole('region', { name: '深度报告' })).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
 });
 
 const caseId = '6b56bc33-ca47-4d63-8123-1261d851dab5';
