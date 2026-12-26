@@ -73,6 +73,7 @@ except ImportError:  # pragma: no cover - fallback before Branch A merges
             return max(float(o_val), float(c))
         return float(hi)
 
+
 log = logging.getLogger(__name__)
 
 # Advisory locks: 420240 is shared with okx_v3 hourly tick for cycle mutations;
@@ -1136,16 +1137,13 @@ def _ensure_synthetic_start_pivot(
     """
     lo_bound = start_at - start_earlier_cap
     has_non_wick_start = any(
-        p.kind == "L" and not p.is_wick and lo_bound <= p.time < top_at
-        for p in pivots
+        p.kind == "L" and not p.is_wick and lo_bound <= p.time < top_at for p in pivots
     )
     if has_non_wick_start:
         return pivots
 
     candidates = [
-        b
-        for b in near_bars
-        if lo_bound <= b[0] < top_at and not _is_lower_wick(b)
+        b for b in near_bars if lo_bound <= b[0] < top_at and not _is_lower_wick(b)
     ]
     if not candidates:
         candidates = [b for b in near_bars if b[0] < top_at and not _is_lower_wick(b)]
@@ -1482,9 +1480,7 @@ def check_detector_baseline(
         )
         max_close_to_top = max(b[4] for b in rise_bars)
         min_close_in_fall = min(b[4] for b in fall_bars)
-        close_rise = (
-            (max_close_to_top / start_close - 1.0) if start_close > 0 else 0.0
-        )
+        close_rise = (max_close_to_top / start_close - 1.0) if start_close > 0 else 0.0
         if close_rise < MIN_RISE_RATIO:
             return False, "too_small", "按收盘价计算涨幅不足 20%（疑似单根插针）。"
         close_rise_abs = max_close_to_top - start_close
@@ -2242,9 +2238,7 @@ async def _apply_merge_next(
     if target["status"] == "open":
         new_low_t = target["low_at"] or target["evaluated_at"] or new_top_t
         new_low_p = (
-            float(target["low_price"])
-            if target["low_price"] is not None
-            else new_top_p
+            float(target["low_price"]) if target["low_price"] is not None else new_top_p
         )
         fall_pct = (1.0 - new_low_p / new_top_p) * 100.0 if new_top_p > 0 else 0.0
         hours_down = (_as_utc(new_low_t) - new_top_t) / HOUR
