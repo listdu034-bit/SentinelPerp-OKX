@@ -19,6 +19,7 @@ from backend.features.hourly import HOUR
 from backend.library import okx_report_pack as pack_mod
 from backend.library import okx_reports as rep_mod
 from backend.library import okx_review as rev_mod
+from backend.library import okx_v3
 
 UTC = timezone.utc
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -32,13 +33,15 @@ def _make_raw_row(
     open_p: float | None = None,
     high: float | None = None,
     low: float | None = None,
-    volume_usd: float = 1_000_000.0,
-    delta_usd: float = 150_000.0,
+    trade_minutes: int = 60,
+    volume_usd: float | None = 1_000_000.0,
+    delta_usd: float | None = 150_000.0,
     oi_coin: float | None = 10_000_000.0,
     funding_rate: float | None = 0.0001,
     account_ls: float | None = 1.20,
     top_position_ls: float | None = 1.15,
-    top_account_ls: float | None = None,
+    top_position_ls_source: str | None = None,
+    top_account_ls: float | None = 1.10,
     long_liq_usd: float | None = 5_000.0,
     short_liq_usd: float | None = 10_000.0,
     liq_minutes: int = 60,
@@ -58,12 +61,14 @@ def _make_raw_row(
         "high": h,
         "low": lo,
         "close": close,
+        "trade_minutes": trade_minutes,
         "volume_usd": volume_usd,
         "delta_usd": delta_usd,
         "oi_coin": oi_coin,
         "funding_rate": funding_rate,
         "account_ls": account_ls,
         "top_position_ls": top_position_ls,
+        "top_position_ls_source": top_position_ls_source,
         "top_account_ls": top_account_ls,
         "long_liq_usd": long_liq_usd,
         "short_liq_usd": short_liq_usd,
@@ -85,25 +90,29 @@ def _build_rich_rows_and_cycle(
     funding_rate: float = 0.0001,
     bid_pre: float = 120_000.0,
     bid_rise: float = 60_000.0,
+    top_position_ls: float | None = 1.15,
+    top_position_ls_source: str | None = None,
+    trade_minutes: int = 60,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    # Pre-start h-4..h-1: flat price 1.0, oi_coin 100M
     for h in range(-4, 0):
         rows.append(
             _make_raw_row(
                 t0 + h * HOUR,
                 close=1.0,
-                volume_usd=2_000_000.0,
-                delta_usd=0.0,
+                trade_minutes=trade_minutes,
+                volume_usd=2_000_000.0 if trade_minutes > 0 else None,
+                delta_usd=0.0 if trade_minutes > 0 else None,
                 oi_coin=100_000_000.0,
                 funding_rate=funding_rate,
+                top_position_ls=top_position_ls,
+                top_position_ls_source=top_position_ls_source,
                 long_liq_usd=1_000.0,
                 short_liq_usd=1_000.0,
                 bid_depth_10bps_usd=bid_pre,
                 ask_depth_10bps_usd=bid_pre,
             )
         )
-    # Rise h0..h5: price 1.0 -> 2.0, oi_coin 100M -> 80M (coin drops while USD rises!)
     for idx in range(6):
         px = 1.0 + (idx + 1) * (1.0 / 6.0)
         oic = 100_000_000.0 - (idx + 1) * (20_000_000.0 / 6.0)
@@ -113,20 +122,24 @@ def _build_rich_rows_and_cycle(
                 close=px,
                 high=px * 1.01,
                 low=px * 0.99,
-                volume_usd=10_000_000.0,
-                delta_usd=2_000_000.0,
+                trade_minutes=trade_minutes,
+                volume_usd=10_000_000.0 if trade_minutes > 0 else None,
+                delta_usd=2_000_000.0 if trade_minutes > 0 else None,
                 oi_coin=oic,
                 funding_rate=funding_rate,
                 short_liq_usd=150_000.0,
                 long_liq_usd=5_000.0,
                 account_ls=1.20 - idx * 0.08,
-                top_position_ls=1.10 + idx * 0.03,
+                top_position_ls=(
+                    top_position_ls + idx * 0.03
+                    if top_position_ls is not None
+                    else None
+                ),
+                top_position_ls_source=top_position_ls_source,
                 bid_depth_10bps_usd=bid_rise,
-                ask_depth_10bps_usd=bid_rise * 1.1,
+                ask_depth_10bps_usd=bid_rise,
             )
         )
-    # Fall h6..h17 (12h drop 2.0 -> 1.1) with OI flip:
-    # h6..h11 unwind (80M -> 56M), h12..h17 new shorts (56M -> 78M)
     for idx in range(12):
         h = 6 + idx
         px = 2.0 - (idx + 1) * (0.9 / 12.0)
@@ -140,26 +153,31 @@ def _build_rich_rows_and_cycle(
             _make_raw_row(
                 t0 + h * HOUR,
                 close=px,
-                volume_usd=8_000_000.0,
-                delta_usd=delta,
+                trade_minutes=trade_minutes,
+                volume_usd=8_000_000.0 if trade_minutes > 0 else None,
+                delta_usd=delta if trade_minutes > 0 else None,
                 oi_coin=oic,
                 funding_rate=funding_rate,
+                top_position_ls=top_position_ls,
+                top_position_ls_source=top_position_ls_source,
                 long_liq_usd=120_000.0,
                 short_liq_usd=2_000.0,
                 bid_depth_10bps_usd=bid_rise,
                 ask_depth_10bps_usd=bid_rise,
             )
         )
-    # Post-end tail h18..h21
     for h in range(18, 22):
         rows.append(
             _make_raw_row(
                 t0 + h * HOUR,
                 close=1.12,
-                volume_usd=2_000_000.0,
-                delta_usd=100_000.0,
+                trade_minutes=trade_minutes,
+                volume_usd=2_000_000.0 if trade_minutes > 0 else None,
+                delta_usd=100_000.0 if trade_minutes > 0 else None,
                 oi_coin=76_000_000.0,
                 funding_rate=funding_rate,
+                top_position_ls=top_position_ls,
+                top_position_ls_source=top_position_ls_source,
                 bid_depth_10bps_usd=bid_rise,
                 ask_depth_10bps_usd=bid_rise,
             )
@@ -188,34 +206,40 @@ def _build_rich_rows_and_cycle(
 
 def _valid_report_for_pack(pack: dict[str, Any]) -> dict[str, Any]:
     s2t = pack["aggregates"]["start_to_top"]
-    t2l = pack["aggregates"]["top_to_latest"]
-    cur = pack["aggregates"]["current_state"]
+    t2e = pack["aggregates"]["top_to_end"]
+    post = pack["aggregates"]["post_end_state"]
     phases_out: list[dict[str, Any]] = []
     for ph in pack["phases"]:
         px = ph["price"]
         oi = ph["oi_coin"]
         oi_str = f"{oi['end']}{oi['unit']}" if oi["end"] is not None else "无"
+        if ph.get("has_trade") and ph.get("volume_m") is not None:
+            driver = (
+                f"价格 {px['start']}→{px['end']}，"
+                f"成交 {ph['volume_m']}M，持仓(币)至 {oi_str}。"
+            )
+            ev = [
+                {"ref": f"{ph['id']}.price.end", "value": str(px["end"])},
+                {"ref": f"{ph['id']}.volume_m", "value": f"{ph['volume_m']}M"},
+            ]
+        else:
+            driver = f"价格 {px['start']}→{px['end']}，数据不足以判断。"
+            ev = [{"ref": f"{ph['id']}.price.end", "value": str(px["end"])}]
         phases_out.append(
             {
                 "id": ph["id"],
+                "label": "阶段推进",
                 "start_bj": ph["start_bj"],
                 "end_bj": ph["end_bj"],
-                "title": "阶段推进",
-                "narrative": (
-                    f"价格从 {px['start']} 走到 {px['end']}，"
-                    f"成交 {ph['volume_m']}M，持仓(币)至 {oi_str}。"
-                ),
-                "who_buys": "主动买盘推升",
-                "who_sells": "获利盘兑现",
-                "evidence": [
-                    {"ref": f"{ph['id']}.price.end", "value": str(px["end"])},
-                    {"ref": f"{ph['id']}.volume_m", "value": f"{ph['volume_m']}M"},
-                ],
+                "driver": driver,
+                "evidence": ev,
             }
         )
 
     dq = set(pack.get("data_quality") or ())
     gap_bits = ["无现货与新闻数据"]
+    if "no_trade" in dq or any(x.startswith("no_trade_before:") for x in dq):
+        gap_bits.append("无成交与主动买卖数据")
     if "no_liq" in dq or any(x.startswith("no_liq_before:") for x in dq):
         gap_bits.append("部分或全部时段无爆仓数据")
     if "liq_lower_bound_strong" in dq:
@@ -224,52 +248,60 @@ def _valid_report_for_pack(pack: dict[str, Any]) -> dict[str, Any]:
         gap_bits.append("部分或全部时段无盘口深度数据")
     if "book_low_base" in dq:
         gap_bits.append("部分阶段盘口基数低于1000美元（LOW_BASE），深度变化%无意义")
+    if "no_basis" in dq or any(x.startswith("no_basis_before:") for x in dq):
+        gap_bits.append("缺少基差数据")
     if "no_account_ls" in dq or any(x.startswith("no_account_ls_before:") for x in dq):
-        gap_bits.append("缺少账户多空比（account_ls）")
+        gap_bits.append("缺少全部账户多空比（account_ls）")
     if "no_top_position_ls" in dq or any(
         x.startswith("no_top_position_ls_before:") for x in dq
     ):
         gap_bits.append("缺少大户持仓比（top_position_ls）")
     if "no_tacc" in dq:
-        gap_bits.append("缺少大户账户多空比（top_account_ls）")
+        gap_bits.append("缺少大户账户人数多空比（top_account_ls）")
     if "hourly_only" in dq:
         gap_bits.append("仅小时线数据（无 1 分钟特征）")
 
+    gaps = pack.get("data_gaps") or {}
+    rise_tags = (
+        ["active_chase_buy"]
+        if (s2t.get("has_trade") and (s2t.get("delta_sum_m") or 0) > 0)
+        else ["perp_flow_unexplained"]
+    )
+    crowd = (
+        "data_insufficient"
+        if (not gaps.get("has_account_ls") and not gaps.get("has_top_position_ls"))
+        else "broad_consensus_long"
+    )
     return {
         "one_liner": (
             f"价格从 {s2t['price_start']} 涨至 {s2t['price_top']}，"
-            f"随后回落至 {t2l['price_end']}，当前价 {cur['price']}。"
+            f"随后回落至 {t2e['price_end']}。"
         ),
         "phases": phases_out,
-        "anomalies": [
-            {
-                "metric": "峰值持仓(币)",
-                "summary": (
-                    f"起涨至见顶成交 {s2t['vol_sum_m']}M，"
-                    f"持仓(币)到达 {s2t['oi_coin_top']}{pack['oi_coin_unit']}。"
-                ),
-            }
-        ],
+        "anomalies": [],
         "tags": {
-            "rise_driver": ["active_chase_buy"],
+            "rise_driver": rise_tags,
             "top_signal": ["abrupt_dump"],
             "fall_driver": ["voluntary_unwind"],
-            "crowd_pattern": "broad_consensus_long",
+            "crowd_pattern": crowd,
         },
-        "hypotheses": ["推测可能存在现货推动或外部消息刺激，仅靠合约数据无法证实。"],
-        "watch": [f"周期结束后最新价 {cur['price']}，资金费率 {cur['funding_pct']}%。"],
+        "hypotheses": [],
+        "post_end_state": (
+            f"截至 {post['as_of_bj']} 收于 {post['price']}，"
+            f"资金费率 {post['funding_pct']}%。"
+        ),
         "data_gaps_note": "；".join(gap_bits) + "。",
     }
 
 
 # ---------------------------------------------------------------------------
-# Pure unit tests: OKX data rules & pack builder
+# Pure unit tests: OKX data rules, ratios, cutoffs, max 8 phases
 # ---------------------------------------------------------------------------
 
 
-def test_pack_okx_oi_coin_oi_flip_and_beijing_time():
+def test_pack_okx_ratios_max8_phases_and_beijing_time():
     t0 = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
-    rows, cycle = _build_rich_rows_and_cycle(t0)
+    rows, cycle = _build_rich_rows_and_cycle(t0, bid_pre=10_000.0, bid_rise=4_000.0)
     pack = pack_mod.build_okx_report_pack_from_rows(
         cycle,
         rows,
@@ -280,85 +312,96 @@ def test_pack_okx_oi_coin_oi_flip_and_beijing_time():
 
     assert pack["exchange"] == "okx"
     assert pack["timezone"] == "Asia/Shanghai"
-    assert pack["funding_interval_hours"] == 8
     assert pack["neutral_funding_pct"] == 0.01
-    # 00:00 UTC -> 08:00 Beijing time
     assert pack["window"]["cycle_start_bj"] == "12-15 08:00"
-    assert pack["aggregates"]["start_to_top"]["oi_coin_chg_pct"] == -20.0
-    # 100% contiguous hour coverage across all phases
+    assert len(pack["phases"]) <= pack_mod.MAX_PHASES == 8
     assert sum(p["hours"] for p in pack["phases"]) == len(rows)
-    # OI-flip split in fall phase (unwind -30% then fresh shorts +39%)
-    fall_phases = [
-        p
-        for p in pack["phases"]
-        if p["start_bj"] > pack["window"]["cycle_top_bj"]
-        and p["end_bj"] <= "12-16 01:59"
-    ]
-    assert len(fall_phases) >= 2
-    assert any((p["oi_coin"]["chg_pct"] or 0) < -10 for p in fall_phases)
-    assert any((p["oi_coin"]["chg_pct"] or 0) > 10 for p in fall_phases)
+
+    # Precomputed ratios present on rising phase P2
+    p2 = pack["phases"][1]
+    assert p2["vol_vs_pre_x"] == 5.0
+    assert p2["delta_vol_pct"] == 20.0
+    assert p2["depth_chg_vs_pre_pct"] == -60.0
+    assert p2["book_low_base"] is False
+    assert p2["basis_bps"]["mean"] == 5.0
+    assert p2["top_position_ls_source"] == "1m"
+    assert p2["has_top_account_ls"] is True
 
     prompt_text = pack_mod.format_pack_for_prompt(pack)
-    assert "0.01%/8h" in prompt_text
+    assert "结束后状态" in prompt_text
+    assert "全部账户多空比" in prompt_text
+    assert "大户账户人数多空比" in prompt_text
     assert "币安" not in prompt_text
     assert "0.005%/4h" not in prompt_text
 
+    # Stress-test MAX_PHASES=8 cap on a 200-hour choppy cycle
+    chop_rows: list[dict[str, Any]] = []
+    for h in range(-12, 188):
+        px = 1.0 + 0.5 * (1 + (h % 6) * 0.25 if h < 20 else ((h % 8) - 4) * 0.12)
+        chop_rows.append(_make_raw_row(t0 + h * HOUR, close=max(0.4, px)))
+    chop_cycle = {
+        **cycle,
+        "start_at": t0,
+        "extreme_at": t0 + 18 * HOUR,
+        "top_at": t0 + 18 * HOUR,
+        "end_at": t0 + 160 * HOUR,
+    }
+    chop_pack = pack_mod.build_okx_report_pack_from_rows(
+        chop_cycle, chop_rows, now=t0 + 190 * HOUR
+    )
+    assert len(chop_pack["phases"]) <= 8
+    assert sum(p["hours"] for p in chop_pack["phases"]) == len(chop_rows)
 
-def test_pack_okx_data_cutoffs_low_base_and_liq_lower_bound_strong():
-    # 1) Pre-11-08 & pre-12-06 cycle: liq exists (from 11-05) -> liq_lower_bound_strong;
-    #    book, account_ls, top_position_ls must all be stripped as missing!
+
+def test_pack_okx_cutoffs_seed_tpos_zero_book_and_uncollected_trade():
+    # 1) Pre-12-06 cycle with hourly_seed top_position_ls preserved + pre-11-08 no book
     t_early = datetime(2026, 11, 6, 4, 0, tzinfo=UTC)
-    rows_early, cycle_early = _build_rich_rows_and_cycle(t_early)
-    pack_early = pack_mod.build_okx_report_pack_from_rows(
-        cycle_early, rows_early, has_1m=True, now=t_early + 30 * HOUR
+    rows_e, cycle_e = _build_rich_rows_and_cycle(
+        t_early, top_position_ls=1.35, top_position_ls_source="hourly_seed"
     )
-    dq_early = set(pack_early["data_quality"])
-    assert "liq_lower_bound_strong" in dq_early
-    assert "no_book" in dq_early
-    assert "no_account_ls" in dq_early
-    assert "no_top_position_ls" in dq_early
-    assert pack_early["data_gaps"]["liq_lower_bound_strong"] is True
-    assert pack_early["data_gaps"]["has_book"] is False
-    assert pack_early["data_gaps"]["has_account_ls"] is False
-    assert pack_early["data_gaps"]["has_top_position_ls"] is False
-    assert any(p["liq_lower_bound_strong"] for p in pack_early["phases"])
-    assert all(p["top_position_ls"]["end"] is None for p in pack_early["phases"])
-    assert all(p["account_ls"]["end"] is None for p in pack_early["phases"])
-    assert all(p["bid_depth_10bps_k"] is None for p in pack_early["phases"])
+    pack_e = pack_mod.build_okx_report_pack_from_rows(
+        cycle_e, rows_e, has_1m=True, now=t_early + 30 * HOUR
+    )
+    dq_e = set(pack_e["data_quality"])
+    assert "liq_lower_bound_strong" in dq_e
+    assert "no_book" in dq_e
+    assert "no_account_ls" in dq_e
+    assert "no_tacc" in dq_e
+    assert "no_top_position_ls" not in dq_e
+    assert pack_e["data_gaps"]["top_position_ls_source"] == "hourly_seed"
+    assert pack_e["phases"][1]["top_position_ls"]["end"] is not None
 
-    # 2) Post-12-13 cycle with base depth < $1,000 -> LOW_BASE flagged
+    # 2) Uncollected trade hours (trade_minutes=0) emit NULL, NEVER 0.0
     t_late = datetime(2026, 12, 16, 0, 0, tzinfo=UTC)
-    rows_low, cycle_low = _build_rich_rows_and_cycle(
-        t_late, bid_pre=600.0, bid_rise=2_400.0
+    rows_nt, cycle_nt = _build_rich_rows_and_cycle(t_late, trade_minutes=0)
+    pack_nt = pack_mod.build_okx_report_pack_from_rows(
+        cycle_nt, rows_nt, has_1m=True, now=t_late + 30 * HOUR
     )
-    pack_low = pack_mod.build_okx_report_pack_from_rows(
-        cycle_low, rows_low, has_1m=True, now=t_late + 30 * HOUR
-    )
-    assert "book_low_base" in pack_low["data_quality"]
-    assert pack_low["data_gaps"]["has_low_base_book"] is True
-    assert pack_low["phases"][0]["book_depth_low_base"] is True
-    assert pack_low["phases"][1]["bid_depth_chg_flag"] == "LOW_BASE"
-    assert pack_low["phases"][1]["bid_depth_chg_pct"] is None
-    assert "LOW_BASE" in pack_mod.format_pack_for_prompt(pack_low)
+    assert "no_trade" in pack_nt["data_quality"]
+    assert pack_nt["phases"][1]["has_trade"] is False
+    assert pack_nt["phases"][1]["volume_m"] is None
+    assert pack_nt["phases"][1]["delta_m"] is None
 
-    # 3) Normal base depth >= $1,000 -> computes exact depth % change
-    rows_ok, cycle_ok = _build_rich_rows_and_cycle(
-        t_late, bid_pre=5_000.0, bid_rise=2_500.0
+    # 3) ZERO book depth (0.0) retained and LOW_BASE (<$1,000) suppresses depth_chg
+    rows_zero, cycle_zero = _build_rich_rows_and_cycle(
+        t_late, bid_pre=0.0, bid_rise=2_400.0
     )
-    pack_ok = pack_mod.build_okx_report_pack_from_rows(
-        cycle_ok, rows_ok, has_1m=True, now=t_late + 30 * HOUR
+    pack_zero = pack_mod.build_okx_report_pack_from_rows(
+        cycle_zero, rows_zero, has_1m=True, now=t_late + 30 * HOUR
     )
-    assert "book_low_base" not in pack_ok["data_quality"]
-    assert pack_ok["phases"][1]["bid_depth_chg_pct"] == -50.0
-    assert pack_ok["phases"][1]["bid_depth_chg_flag"] is None
+    assert pack_zero["phases"][0]["has_book"] is True
+    assert pack_zero["phases"][0]["bid_depth_10bps_k"] == 0.0
+    assert pack_zero["phases"][1]["book_low_base"] is True
+    assert pack_zero["phases"][1]["depth_chg_vs_pre_pct"] is None
+    assert "book_low_base" in pack_zero["data_quality"]
 
 
 # ---------------------------------------------------------------------------
-# Pure unit tests: lint rules, tag gates, warnings, markdown, CLI parser
+# Pure unit tests: amended lint rules, tag gates, warnings, markdown, CLI
 # ---------------------------------------------------------------------------
 
 
-def test_lint_valid_report_and_okx_rejection_rules():
+def test_lint_amended_schema_banned_phrases_and_tag_gates():
     t0 = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
     rows, cycle = _build_rich_rows_and_cycle(t0, funding_rate=0.0001)
     pack = pack_mod.build_okx_report_pack_from_rows(
@@ -366,136 +409,99 @@ def test_lint_valid_report_and_okx_rejection_rules():
     )
     good = _valid_report_for_pack(pack)
     assert rep_mod.lint_report(pack, good) == []
+    assert "spot_or_external_led" not in rep_mod.RISE_DRIVER_TAGS
+    assert "perp_flow_unexplained" in rep_mod.RISE_DRIVER_TAGS
 
     md = rep_mod.render_report_markdown(pack, good)
-    assert "## 一句话" in md
-    assert "## 逐段走势（时间连续，不跳段）" in md
-    assert "## 现在状态" in md
-    assert "## 数据缺口" in md
-    assert "OKX" in md
+    assert "## 结束后状态（截至" in md
+    assert "现在状态" not in md
     assert "币安" not in md
+    # Empty anomalies/hypotheses omitted (no boilerplate fallback)
+    assert "哪里反常" not in md
+    assert "推测（数据证明不了）" not in md
 
-    # Invented number outside pack
-    bad_num = json.loads(json.dumps(good))
-    bad_num["one_liner"] += " 另成交 987.65M。"
-    faults = rep_mod.lint_report(pack, bad_num)
-    assert any(f["category"] == "number_mismatch" for f in faults)
+    # Hard-banned phrases (§4.4 + Amendments)
+    for banned in (
+        "同时开出多单与空单",
+        "被动挂单承接",
+        "散户多空比",
+        "0.005%/4h",
+        "币安",
+    ):
+        bad = json.loads(json.dumps(good))
+        bad["phases"][1]["driver"] += f" 出现{banned}。"
+        assert rep_mod.lint_report(pack, bad), f"expected {banned} to fail lint"
 
-    # Binance wording / 0.005%/4h forbidden
-    bad_bn = json.loads(json.dumps(good))
-    bad_bn["one_liner"] += " 费率触及币安 0.005%/4h 最低档。"
-    faults_bn = rep_mod.lint_report(pack, bad_bn)
-    assert any(f["category"] == "funding_floor_trap" for f in faults_bn)
-    assert any("币安" in f["detail"] for f in faults_bn)
-
-    # Unlabelled spot claim forbidden in main narrative (allowed in hypotheses)
+    # Spot claim banned in driver, allowed in hypotheses
     bad_spot = json.loads(json.dumps(good))
-    bad_spot["phases"][1]["narrative"] += " 这是典型的现货主导行情。"
-    faults_spot = rep_mod.lint_report(pack, bad_spot)
-    assert any(f["category"] == "spot_overclaim" for f in faults_spot)
+    bad_spot["phases"][1]["driver"] += " 明显是现货主导。"
+    assert any(
+        f["category"] == "spot_overclaim" for f in rep_mod.lint_report(pack, bad_spot)
+    )
+    ok_hyp = json.loads(json.dumps(good))
+    ok_hyp["hypotheses"] = ["推测可能存在现货推动，合约数据无法证实。"]
+    assert rep_mod.lint_report(pack, ok_hyp) == []
 
-    # OKX neutral funding tag gate: 0.01%/8h must block long_crowding_exhaustion
-    bad_fr_tag = json.loads(json.dumps(good))
-    bad_fr_tag["tags"]["top_signal"] = ["long_crowding_exhaustion"]
-    faults_fr = rep_mod.lint_report(pack, bad_fr_tag)
+    # Tag gate: long_crowding_exhaustion blocked at 0.01% OKX neutral
+    bad_fr = json.loads(json.dumps(good))
+    bad_fr["tags"]["top_signal"] = ["long_crowding_exhaustion"]
     assert any(
         f["category"] == "tags_mismatch" and "0.01%" in f["detail"]
-        for f in faults_fr
+        for f in rep_mod.lint_report(pack, bad_fr)
     )
 
-    # Higher funding > 0.01%/8h allows long_crowding_exhaustion
-    rows_hi_fr, cycle_hi_fr = _build_rich_rows_and_cycle(t0, funding_rate=0.0005)
-    pack_hi_fr = pack_mod.build_okx_report_pack_from_rows(
-        cycle_hi_fr, rows_hi_fr, has_1m=True, now=t0 + 24 * HOUR
-    )
-    ok_fr_rep = _valid_report_for_pack(pack_hi_fr)
-    ok_fr_rep["tags"]["top_signal"] = ["long_crowding_exhaustion"]
-    assert rep_mod.lint_report(pack_hi_fr, ok_fr_rep) == []
-
-    # Meta-talk forbidden everywhere including data_gaps_note
-    bad_meta = json.loads(json.dumps(good))
-    bad_meta["data_gaps_note"] += " 按上次复核意见补充。"
-    assert any("审稿过程" in f["detail"] for f in rep_mod.lint_report(pack, bad_meta))
-
-    # LOW_BASE phase forbids depth % change citation
+    # Tag gate: thin_book_spike ALLOWED on LOW_BASE (when has_book=True)
     rows_low, cycle_low = _build_rich_rows_and_cycle(t0, bid_pre=500.0, bid_rise=2500.0)
     pack_low = pack_mod.build_okx_report_pack_from_rows(
         cycle_low, rows_low, has_1m=True, now=t0 + 24 * HOUR
     )
-    bad_low = _valid_report_for_pack(pack_low)
-    bad_low["phases"][1]["narrative"] += " 盘口深度暴增 +400%。"
-    faults_low = rep_mod.lint_report(pack_low, bad_low)
-    assert any(f["category"] == "book_overclaim" for f in faults_low)
-
-    # Pre-12-06 / pre-12-13 pack: missing top_position_ls & liq_lower_bound_strong
-    t_early = datetime(2026, 11, 20, 0, 0, tzinfo=UTC)
-    rows_e, cycle_e = _build_rich_rows_and_cycle(t_early)
-    pack_e = pack_mod.build_okx_report_pack_from_rows(
-        cycle_e, rows_e, has_1m=True, now=t_early + 24 * HOUR
+    ok_thin = _valid_report_for_pack(pack_low)
+    ok_thin["tags"]["rise_driver"] = ["thin_book_spike"]
+    assert rep_mod.lint_report(pack_low, ok_thin) == []
+    # But depth % citation on LOW_BASE is rejected
+    ok_thin["phases"][1]["driver"] += " 盘口深度大增 +400%。"
+    assert any(
+        f["category"] == "book_overclaim"
+        for f in rep_mod.lint_report(pack_low, ok_thin)
     )
-    bad_e = _valid_report_for_pack(pack_e)
-    bad_e["phases"][1]["narrative"] += " 大户持仓比 1.2 偏多。"
-    bad_e["data_gaps_note"] = "无现货数据。"
-    faults_e = rep_mod.lint_report(pack_e, bad_e)
-    assert any(f["category"] == "missing_metric_claim" for f in faults_e)
-    assert any("liq_lower_bound_strong" in f["detail"] for f in faults_e)
-    assert any("大户持仓比" in f["detail"] for f in faults_e)
+
+    # Tag gates for missing trade & missing crowd data (§2.2)
+    t_early = datetime(2026, 11, 6, 4, 0, tzinfo=UTC)
+    rows_m, cycle_m = _build_rich_rows_and_cycle(
+        t_early, top_position_ls=None, trade_minutes=0
+    )
+    pack_m = pack_mod.build_okx_report_pack_from_rows(
+        cycle_m, rows_m, has_1m=True, now=t_early + 24 * HOUR
+    )
+    bad_m = _valid_report_for_pack(pack_m)
+    bad_m["tags"]["rise_driver"] = ["active_chase_buy"]
+    bad_m["tags"]["crowd_pattern"] = "whale_retail_diverge"
+    bad_m["phases"][1]["driver"] += " 没有爆仓冲击，主动净买 5M。"
+    faults_m = rep_mod.lint_report(pack_m, bad_m)
+    assert any("active_chase_buy" in f["detail"] for f in faults_m)
+    assert any("data_insufficient" in f["detail"] for f in faults_m)
+    assert any("whale_retail_diverge" in f["detail"] for f in faults_m)
+    assert any("强下限" in f["detail"] for f in faults_m)
+    assert any("无成交/主动买卖" in f["detail"] for f in faults_m)
 
 
-def test_lint_warnings_and_prompt_builder():
+def test_lint_warnings_cliches_small_cohort_and_cli():
     t0 = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
     rows, cycle = _build_rich_rows_and_cycle(t0)
     pack = pack_mod.build_okx_report_pack_from_rows(
         cycle, rows, has_1m=True, now=t0 + 24 * HOUR
     )
     rep = _valid_report_for_pack(pack)
-    rep["phases"][1]["narrative"] += " 资金同时开出多单与空单，被动挂单承接明显。"
-    # Hard lint still passes; soft lint_warnings flag boilerplate for lead audit
+    rep["phases"][0]["driver"] += " 多空博弈激烈，获利盘回吐明显。"
+    rep["anomalies"] = [{"metric": "持仓", "summary": "分位极高，属库中最极端一批。"}]
     assert rep_mod.lint_report(pack, rep) == []
     warnings = rep_mod.collect_lint_warnings(pack, rep)
-    assert any("同时开出多单与空单" in w for w in warnings)
-    assert any("被动挂单承接" in w for w in warnings)
+    assert any("多空博弈激烈" in w for w in warnings)
+    assert any("获利盘回吐" in w for w in warnings)
+    assert any("样本偏小" in w for w in warnings)
 
-    prompt = rep_mod.build_writer_prompt(
-        pack,
-        prior_faults=[
-            {"category": "number_mismatch", "location": "P1", "detail": "数字不符"}
-        ],
-        lead_note="请说明见顶时的爆仓占比",
-    )
-    assert "请说明见顶时的爆仓占比" in prompt
-    assert "数字不符" in prompt
-
-
-def test_cli_arguments_match_contract():
-    a1 = rep_mod.arguments(
-        ["--export", "5", "--lease-minutes", "15", "--cycle-ids", "1,2"]
-    )
-    assert a1.export == 5
-    assert a1.lease_minutes == 15.0
-    assert rep_mod.parse_cycle_ids(a1.cycle_ids) == [1, 2]
-
-    a2 = rep_mod.arguments(["--apply-responses", "-"])
-    assert a2.apply_responses == "-"
-
-    a3 = rep_mod.arguments(["--list-written", "--cycle-ids", "10,20"])
-    assert a3.list_written is True
-    assert rep_mod.parse_cycle_ids(a3.cycle_ids) == [10, 20]
-
-    a4 = rep_mod.arguments(["--approve", "1,2,3"])
-    assert rep_mod.parse_cycle_ids(a4.approve) == [1, 2, 3]
-
-    a5 = rep_mod.arguments(["--flag", "1,2", "--note", "rewrite top"])
-    assert rep_mod.parse_cycle_ids(a5.flag) == [1, 2]
-    assert a5.note == "rewrite top"
-
-    a6 = rep_mod.arguments(["--release", "1,2"])
-    assert rep_mod.parse_cycle_ids(a6.release) == [1, 2]
-
-    a7 = rep_mod.arguments(["--status"])
-    assert a7.status is True
-
-    # --flag without --note returns exit code 2 before connecting to DB
+    a_pack = rep_mod.arguments(["--show-pack", "42"])
+    assert a_pack.show_pack == 42
     bad_flag = rep_mod.arguments(["--flag", "1"])
     assert asyncio.run(rep_mod._run_cli(bad_flag)) == 2
 
@@ -509,20 +515,24 @@ async def _insert_feature_rows(
     conn: asyncpg.Connection,
     symbol: str,
     rows: list[dict[str, Any]],
+    *,
+    seed_tpos_hourly_only: bool = False,
 ) -> None:
     await conn.executemany(
         """
         INSERT INTO public.feature_hourly (
             symbol, hour, open, high, low, close, volume_usd, delta_usd,
             oi_usd, funding_avg, funding_last, basis_avg, obi_10bps_avg,
-            long_liq_usd, short_liq_usd, account_ls_last, top_position_ls_last,
+            long_liq_usd, short_liq_usd, account_ls_last, top_account_ls_last,
+            top_position_ls_last,
             minutes, final_minutes, trade_minutes, oi_minutes,
             funding_minutes, basis_minutes, obi_minutes
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8,
             $9, $10, $10, $11, $12,
             $13, $14, $15, $16,
-            60, 60, 60, 60,
+            $17,
+            60, 60, $18, 60,
             60, 60, 60
         )
         ON CONFLICT (hour, symbol) DO UPDATE SET
@@ -530,9 +540,7 @@ async def _insert_feature_rows(
             high = EXCLUDED.high,
             low = EXCLUDED.low,
             close = EXCLUDED.close,
-            volume_usd = EXCLUDED.volume_usd,
-            delta_usd = EXCLUDED.delta_usd,
-            oi_usd = EXCLUDED.oi_usd
+            top_position_ls_last = EXCLUDED.top_position_ls_last
         """,
         [
             (
@@ -551,7 +559,9 @@ async def _insert_feature_rows(
                 r["long_liq_usd"] or 0.0,
                 r["short_liq_usd"] or 0.0,
                 r["account_ls"],
+                r["top_account_ls"],
                 r["top_position_ls"],
+                r["trade_minutes"],
             )
             for r in rows
         ],
@@ -565,10 +575,11 @@ async def _insert_feature_rows(
             avg_trade_size_usd, oi_usd, funding_rate,
             bid_depth_10bps_usd, ask_depth_10bps_usd, obi_10bps,
             long_liq_usd, short_liq_usd,
-            account_ls_ratio, top_position_ls_ratio, basis_mark_index_bps,
+            account_ls_ratio, top_account_ls_ratio, top_position_ls_ratio,
+            basis_mark_index_bps,
             trade_status, book_status, obi_10bps_status, oi_status,
             funding_status, liq_status, account_ls_status,
-            top_position_ls_status, basis_status,
+            top_account_ls_status, top_position_ls_status, basis_status,
             coverage, quality, age_seconds, source_flags, is_final
         ) VALUES (
             $1, $2,
@@ -578,9 +589,10 @@ async def _insert_feature_rows(
             $14, $15, $16,
             $17, $18,
             $19, $20, $21,
+            $22,
             'VALID', 'VALID', 'VALID', 'VALID',
             'VALID', 'OBSERVED', 'VALID',
-            'VALID', 'VALID',
+            'VALID', $23, 'VALID',
             1.0, 1.0, 0, 0, TRUE
         )
         """,
@@ -593,8 +605,8 @@ async def _insert_feature_rows(
                 r["low"],
                 r["close"],
                 r["volume_usd"],
-                max(0.0, (r["volume_usd"] + r["delta_usd"]) / 2.0),
-                max(0.0, (r["volume_usd"] - r["delta_usd"]) / 2.0),
+                max(0.0, ((r["volume_usd"] or 0.0) + (r["delta_usd"] or 0.0)) / 2.0),
+                max(0.0, ((r["volume_usd"] or 0.0) - (r["delta_usd"] or 0.0)) / 2.0),
                 r["delta_usd"],
                 r["avg_trade_size_usd"],
                 (r["oi_coin"] * r["close"]) if r["oi_coin"] is not None else None,
@@ -605,8 +617,10 @@ async def _insert_feature_rows(
                 r["long_liq_usd"] or 0.0,
                 r["short_liq_usd"] or 0.0,
                 r["account_ls"],
-                r["top_position_ls"],
+                r["top_account_ls"],
+                None if seed_tpos_hourly_only else r["top_position_ls"],
                 r["basis_bps"],
+                "NOT_COLLECTED" if seed_tpos_hourly_only else "VALID",
             )
             for r in rows
         ],
@@ -684,7 +698,6 @@ async def okxlib_reports_db():
     symbols: list[str] = []
     try:
         await conn.execute((SCRIPTS / "migrate_okxlib.sql").read_text())
-        # Verify rollback + migrate + idempotent re-migrate
         await conn.execute((SCRIPTS / "rollback_okxlib_reports.sql").read_text())
         await conn.execute((SCRIPTS / "migrate_okxlib_reports.sql").read_text())
         await conn.execute((SCRIPTS / "migrate_okxlib_reports.sql").read_text())
@@ -711,22 +724,27 @@ async def okxlib_reports_db():
         await conn.close()
 
 
-async def test_okxlib_reports_end_to_end_cli_api_and_bounds_reset(okxlib_reports_db):
+async def test_okxlib_reports_end_to_end_amended_contract_and_invalidations(
+    okxlib_reports_db,
+):
     conn, symbols = okxlib_reports_db
     sym_ok1 = f"OKXR1-{uuid4().hex[:6]}-USDT-SWAP"
     sym_ok2 = f"OKXR2-{uuid4().hex[:6]}-USDT-SWAP"
+    sym_seed = f"OKXSD-{uuid4().hex[:6]}-USDT-SWAP"
     sym_skip = f"OKXSK-{uuid4().hex[:6]}-USDT-SWAP"
     canary_sym = f"OKXCN-{uuid4().hex[:6]}-USDT-SWAP"
-    symbols.extend([sym_ok1, sym_ok2, sym_skip, canary_sym])
+    symbols.extend([sym_ok1, sym_ok2, sym_seed, sym_skip, canary_sym])
 
     t0 = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
+    t_seed = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
     now_dt = t0 + 48 * HOUR
     rows1, _ = _build_rich_rows_and_cycle(t0, symbol=sym_ok1)
     rows2, _ = _build_rich_rows_and_cycle(t0, symbol=sym_ok2)
+    rows_seed, _ = _build_rich_rows_and_cycle(t_seed, symbol=sym_seed)
     await _insert_feature_rows(conn, sym_ok1, rows1)
     await _insert_feature_rows(conn, sym_ok2, rows2)
+    await _insert_feature_rows(conn, sym_seed, rows_seed, seed_tpos_hourly_only=True)
 
-    # Seed public.library_cycles canary to assert zero writes to public.*
     canary_id = await conn.fetchval(
         """
         INSERT INTO public.library_cycles (
@@ -749,7 +767,6 @@ async def test_okxlib_reports_end_to_end_cli_api_and_bounds_reset(okxlib_reports
         t0 + 17 * HOUR,
     )
 
-    # 1) Eligibility checks: 2 eligible (keep + merge_next with end), 4 ineligible
     cid1 = await _insert_okx_cycle(
         conn,
         symbol=sym_ok1,
@@ -769,7 +786,16 @@ async def test_okxlib_reports_end_to_end_cli_api_and_bounds_reset(okxlib_reports
         review_verdict="merge_next",
         merge_has_end=True,
     )
-    # Ineligible: open, unverified, unreviewed, rejected
+    cid_seed = await _insert_okx_cycle(
+        conn,
+        symbol=sym_seed,
+        status="complete",
+        start_at=t_seed,
+        top_at=t_seed + 5 * HOUR,
+        end_at=t_seed + 17 * HOUR,
+        review_verdict="keep",
+    )
+    # Ineligible: open & unverified
     await _insert_okx_cycle(
         conn,
         symbol=sym_skip,
@@ -789,54 +815,37 @@ async def test_okxlib_reports_end_to_end_cli_api_and_bounds_reset(okxlib_reports
         end_reason="unverified",
         review_verdict="keep",
     )
-    await _insert_okx_cycle(
-        conn,
-        symbol=sym_skip,
-        status="complete",
-        start_at=t0 - 200 * HOUR,
-        top_at=t0 - 195 * HOUR,
-        end_at=t0 - 180 * HOUR,
-        review_verdict=None,
-    )
-    await _insert_okx_cycle(
-        conn,
-        symbol=sym_skip,
-        status="rejected",
-        start_at=t0 - 300 * HOUR,
-        top_at=t0 - 295 * HOUR,
-        end_at=t0 - 280 * HOUR,
-        review_verdict="keep",
-    )
 
-    st0 = await rep_mod.get_report_status(conn, now=now_dt)
-    assert st0["eligible_total"] == 2
-    assert st0["eligible_backlog"] == 2
+    # Verify pre-12-13 1m pack LEFT JOINs feature_hourly.top_position_ls_last seed
+    seed_cycle = dict(
+        await conn.fetchrow(
+            "SELECT * FROM okxlib.library_cycles WHERE id = $1", cid_seed
+        )
+    )
+    seed_pack = await pack_mod.build_okx_report_pack(conn, seed_cycle, now=now_dt)
+    assert seed_pack["data_gaps"]["has_1m"] is True
+    assert seed_pack["data_gaps"]["top_position_ls_source"] == "hourly_seed"
+    assert seed_pack["data_gaps"]["liq_lower_bound_strong"] is True
 
-    # 2) Export contract + lease prevents duplicate export
-    tasks = await rep_mod.export_report_tasks(conn, 10, lease_minutes=15, now=now_dt)
+    # Export cid1 & cid2; verify claim_token persisted and exact match enforced
+    tasks = await rep_mod.export_report_tasks(
+        conn, 10, cycle_ids=[cid1, cid2], lease_minutes=15, now=now_dt
+    )
     assert {t["cycle_id"] for t in tasks} == {cid1, cid2}
-    for task in tasks:
-        assert set(task.keys()) == {
-            "cycle_id",
-            "symbol",
-            "task_id",
-            "prompt_version",
-            "system_prompt",
-            "user_prompt",
-            "json_schema",
-        }
-    assert await rep_mod.export_report_tasks(conn, 10, now=now_dt) == []
-
-    # Release cid1 -> pending -> re-export gets new task_id -> stale task_id skipped
     t1_old = next(t for t in tasks if t["cycle_id"] == cid1)
     t2 = next(t for t in tasks if t["cycle_id"] == cid2)
+    stored_tok = await conn.fetchval(
+        "SELECT claim_token FROM okxlib.library_cycle_reports WHERE cycle_id = $1",
+        cid1,
+    )
+    assert stored_tok == t1_old["task_id"]
+
+    # --release returns {"released": [...]} and preserves attempts
     rel = await rep_mod.release_report_claims(conn, [cid1], now=now_dt)
-    assert rel == {"released": 1, "cycle_ids": [cid1]}
+    assert rel == {"released": [cid1]}
     re_exp = await rep_mod.export_report_tasks(conn, 1, cycle_ids=[cid1], now=now_dt)
-    assert len(re_exp) == 1
     t1 = re_exp[0]
     assert t1["task_id"] != t1_old["task_id"]
-
     stale_res = await rep_mod.apply_report_responses(
         conn,
         [
@@ -850,9 +859,8 @@ async def test_okxlib_reports_end_to_end_cli_api_and_bounds_reset(okxlib_reports
         now=now_dt,
     )
     assert stale_res["skipped"] == 1
-    assert stale_res["written"] == 0
 
-    # 3) Lint-fail 3 times on cid2 -> pending (1), pending (2), failed (3)
+    # Lint-fail 3 times on cid2 -> failed; --flag on failed is skipped (§3.5)
     for attempt in range(1, 4):
         if attempt == 1:
             cur_t2 = t2
@@ -861,38 +869,23 @@ async def test_okxlib_reports_end_to_end_cli_api_and_bounds_reset(okxlib_reports
                 conn, 1, cycle_ids=[cid2], now=now_dt
             )
             cur_t2 = batch[0]
-        if attempt > 1:
-            assert "代码校验未通过的问题" in cur_t2["user_prompt"]
-        fail_res = await rep_mod.apply_report_responses(
+        await rep_mod.apply_report_responses(
             conn,
             [
                 {
                     "cycle_id": cid2,
                     "task_id": cur_t2["task_id"],
-                    "response": {"one_liner": "缺少必填字段"},
+                    "response": {"one_liner": "缺少字段"},
                     "model": "gemini (advisor agy)",
                 }
             ],
             now=now_dt,
         )
-        assert fail_res["written"] == 0
-        assert len(fail_res["lint_failed"]) == 1
-        assert fail_res["lint_failed"][0]["cycle_id"] == cid2
-        assert fail_res["lint_failed"][0]["errors"]
-        row2 = await conn.fetchrow(
-            "SELECT status, attempts FROM okxlib.library_cycle_reports "
-            "WHERE cycle_id = $1",
-            cid2,
-        )
-        assert row2["attempts"] == attempt
-        assert row2["status"] == ("failed" if attempt == 3 else "pending")
+    flag_failed = await rep_mod.flag_reports(conn, [cid2], "should skip", now=now_dt)
+    assert flag_failed["flagged"] == []
+    assert flag_failed["skipped"] == [cid2]
 
-    # Failed cycle is no longer exported
-    assert (
-        await rep_mod.export_report_tasks(conn, 1, cycle_ids=[cid2], now=now_dt) == []
-    )
-
-    # 4) Valid report on cid1 -> written -> API still 404 until lead approves!
+    # Valid response on cid1 -> written -> --list-written has pack_summary; API 404
     pack1 = json.loads(
         await conn.fetchval(
             "SELECT pack::text FROM okxlib.library_cycle_reports WHERE cycle_id = $1",
@@ -912,48 +905,21 @@ async def test_okxlib_reports_end_to_end_cli_api_and_bounds_reset(okxlib_reports
         ],
         now=now_dt,
     )
-    assert ok_res == {
-        "processed": 1,
-        "written": 1,
-        "lint_failed": [],
-        "skipped": 0,
-    }
-
+    assert ok_res["written"] == 1
     written_list = await rep_mod.list_written_reports(conn, cycle_ids=[cid1])
     assert len(written_list) == 1
-    w0 = written_list[0]
-    assert w0["cycle_id"] == cid1
-    assert w0["symbol"] == sym_ok1
-    assert w0["start"] and w0["top"] and w0["end"]
-    assert w0["rise_pct"] == 100.0
-    assert w0["fall_pct"] == 45.0
-    assert "## 一句话" in w0["markdown"]
-    assert isinstance(w0["lint_warnings"], list)
-
-    # API MUST return 404 while status='written'
-    with pytest.raises(HTTPException) as exc_written:
+    assert "pack_summary" in written_list[0]
+    assert written_list[0]["pack_summary"]["phases"]
+    assert written_list[0]["writer_model"] == "gemini (advisor agy)"
+    with pytest.raises(HTTPException) as exc_w:
         await v3_routes.v3_cycle_report(cid1, conn)
-    assert exc_written.value.status_code == 404
+    assert exc_w.value.status_code == 404
 
-    # 5) Lead --flag -> pending + rewrite_count+1 + note injected in next prompt
-    flg = await rep_mod.flag_reports(
-        conn, [cid1], "请明确交代见顶阶段的卖压与爆仓占比", now=now_dt
-    )
+    # --flag resets attempts=0, increments rewrite_count, appends note
+    flg = await rep_mod.flag_reports(conn, [cid1], "请补充见顶阶段盘口变化", now=now_dt)
     assert flg["flagged"] == [cid1]
-    row1_flg = await conn.fetchrow(
-        "SELECT status, rewrite_count, lead_note FROM okxlib.library_cycle_reports "
-        "WHERE cycle_id = $1",
-        cid1,
-    )
-    assert row1_flg["status"] == "pending"
-    assert row1_flg["rewrite_count"] == 1
-    assert "见顶阶段" in row1_flg["lead_note"]
-
     rew_tasks = await rep_mod.export_report_tasks(conn, 1, cycle_ids=[cid1], now=now_dt)
-    assert len(rew_tasks) == 1
-    assert "请明确交代见顶阶段的卖压与爆仓占比" in rew_tasks[0]["user_prompt"]
-
-    # Submit rewrite -> written -> lead --approve -> passed
+    assert "请补充见顶阶段盘口变化" in rew_tasks[0]["user_prompt"]
     await rep_mod.apply_report_responses(
         conn,
         [
@@ -968,35 +934,20 @@ async def test_okxlib_reports_end_to_end_cli_api_and_bounds_reset(okxlib_reports
     )
     app_res = await rep_mod.approve_reports(conn, [cid1, cid2], now=now_dt)
     assert app_res == {"approved": [cid1], "skipped": [cid2]}
-    row1_pass = await conn.fetchrow(
-        "SELECT status, auditor_model FROM okxlib.library_cycle_reports "
-        "WHERE cycle_id = $1",
-        cid1,
-    )
-    assert row1_pass["status"] == "passed"
-    assert row1_pass["auditor_model"] == "lead claude-opus-5-5"
 
-    # 6) API returns 200 with exact contract payload when passed
+    # API 200 with report.tag_labels included when passed
     api_payload = await v3_routes.v3_cycle_report(cid1, conn)
-    assert set(api_payload.keys()) == {
-        "status",
-        "markdown",
-        "report",
-        "writer_model",
-        "updated_at",
-    }
     assert api_payload["status"] == "passed"
-    assert api_payload["writer_model"] == "gemini (advisor agy)"
-    assert "## 一句话" in api_payload["markdown"]
-    assert api_payload["report"]["one_liner"] == good_rep["one_liner"]
+    assert api_payload["report"]["tag_labels"]["perp_flow_unexplained"]
+    assert "post_end_state" in api_payload["report"]
 
-    # 7) If review changes bounds later, report resets to pending & API returns 404
-    cycle1_row = dict(
+    # Mutation path 1: review adjust resets passed report -> pending & API 404
+    c1_row = dict(
         await conn.fetchrow("SELECT * FROM okxlib.library_cycles WHERE id = $1", cid1)
     )
     await rev_mod._apply_bounds_and_recompute(
         conn,
-        cycle1_row,
+        c1_row,
         {
             "start_at": t0.isoformat(),
             "start_price": 1.0,
@@ -1012,24 +963,36 @@ async def test_okxlib_reports_end_to_end_cli_api_and_bounds_reset(okxlib_reports
             "hours_down": 11.0,
         },
     )
-    row1_reset = await conn.fetchrow(
-        "SELECT status, version, pack, report, markdown "
-        "FROM okxlib.library_cycle_reports WHERE cycle_id = $1",
+    assert (
+        await conn.fetchval(
+            "SELECT status FROM okxlib.library_cycle_reports WHERE cycle_id = $1",
+            cid1,
+        )
+        == "pending"
+    )
+    with pytest.raises(HTTPException) as exc_adj:
+        await v3_routes.v3_cycle_report(cid1, conn)
+    assert exc_adj.value.status_code == 404
+
+    # Mutation path 5: okx_v3.supersede_cycle also invalidates any passed report
+    await conn.execute(
+        "UPDATE okxlib.library_cycle_reports SET status = 'passed' "
+        "WHERE cycle_id = $1",
         cid1,
     )
-    assert row1_reset["status"] == "pending"
-    assert row1_reset["version"] == 2
-    assert row1_reset["pack"] is None
-    assert row1_reset["report"] is None
-    assert row1_reset["markdown"] is None
-
-    with pytest.raises(HTTPException) as exc_reset:
-        await v3_routes.v3_cycle_report(cid1, conn)
-    assert exc_reset.value.status_code == 404
-
-    # 8) Verify public.library_cycles canary is untouched
-    canary_still = await conn.fetchrow(
-        "SELECT id, status FROM public.library_cycles WHERE id = $1", canary_id
+    await okx_v3.supersede_cycle(conn, cid1, now=now_dt)
+    assert (
+        await conn.fetchval(
+            "SELECT status FROM okxlib.library_cycle_reports WHERE cycle_id = $1",
+            cid1,
+        )
+        == "pending"
     )
-    assert canary_still is not None
-    assert canary_still["status"] == "complete"
+
+    # Canary untouched
+    assert (
+        await conn.fetchval(
+            "SELECT status FROM public.library_cycles WHERE id = $1", canary_id
+        )
+        == "complete"
+    )

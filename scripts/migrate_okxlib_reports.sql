@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS okxlib.library_cycle_reports (
     mode TEXT NOT NULL DEFAULT 'full'
         CONSTRAINT library_cycle_reports_mode_check
         CHECK (mode IN ('full', 'light')),
-    task_id TEXT,
+    claim_token TEXT,
     pack JSONB,
     report JSONB,
     markdown TEXT,

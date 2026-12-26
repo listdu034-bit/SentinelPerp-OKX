@@ -22,6 +22,7 @@ from backend.library.cycle_detector import DAY
 from backend.library.cycle_matches import RISE_BUCKETS
 from backend.library.cycle_profiles import segments
 from backend.library.cycle_types import CYCLE_TYPE_SQL
+from backend.library.okx_reports import TAG_LABELS_ZH
 from backend.library.okx_review import (
     BARS_SQL,
     FINAL_DELAY,
@@ -777,6 +778,18 @@ WHERE r.cycle_id = $1
   AND c.status = 'complete'
   AND c.end_at IS NOT NULL
   AND coalesce(c.end_reason, '') <> 'unverified'
+  AND EXISTS (
+      SELECT 1 FROM okxlib.library_cycle_reviews rev
+      WHERE rev.cycle_id = c.id
+        AND rev.applied IS TRUE
+        AND (
+            rev.verdict IN ('keep', 'adjust')
+            OR (
+                rev.verdict = 'merge_next'
+                AND (rev.new_bounds->>'end_at') IS NOT NULL
+            )
+        )
+  )
 """
 
 
@@ -803,10 +816,13 @@ async def read_v3_cycle_report(db: Any, cycle_id: int) -> dict[str, Any] | None:
         )
     ):
         return None
+    report_obj = _decode_json(row["report"])
+    if isinstance(report_obj, dict):
+        report_obj = {**report_obj, "tag_labels": dict(TAG_LABELS_ZH)}
     return {
         "status": "passed",
         "markdown": str(row["markdown"] or ""),
-        "report": _decode_json(row["report"]),
+        "report": report_obj,
         "writer_model": row["writer_model"],
         "updated_at": _iso(row["updated_at"]),
     }

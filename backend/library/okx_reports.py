@@ -6,13 +6,15 @@ Flow (OKX v3 only, zero writes to ``public.*``):
     2. Advisor pane writes structured JSON -> deterministic code lint -> Markdown
        (status ``written`` awaiting lead Claude audit).
     3. Lead Claude inspects ``--list-written`` and either ``--approve`` (-> ``passed``)
-       or ``--flag --note`` (-> ``pending`` with ``rewrite_count + 1``).
-    4. Only ``passed`` reports are served by ``GET /api/library/v3/cycles/{id}/report``.
+       or ``--flag --note`` (-> ``pending`` with ``rewrite_count + 1``, ``attempts=0``).
+    4. Only ``passed`` reports matching current cycle state are served by
+       ``GET /api/library/v3/cycles/{id}/report``.
 
-CLI contract (inside api container):
+CLI contract (JSON arrays on stdout/stdin, inside api container):
   python -m backend.library.okx_reports --export N [--lease-minutes M] [--cycle-ids 1,2]
   python -m backend.library.okx_reports --apply-responses -
   python -m backend.library.okx_reports --list-written [--cycle-ids 1,2]
+  python -m backend.library.okx_reports --show-pack ID
   python -m backend.library.okx_reports --approve 1,2,3
   python -m backend.library.okx_reports --flag 1,2 --note "text"
   python -m backend.library.okx_reports --release 1,2
@@ -39,19 +41,21 @@ import asyncpg
 
 from backend.config.settings import get_settings
 from backend.library.okx_report_pack import (
+    MAX_PHASES,
     OKX_NEUTRAL_FUNDING_PCT,
-    OKX_TOP_POS_LS_START,
+    OKX_TOP_POS_LS_1M_START,
     PACK_VERSION,
     build_okx_report_pack,
+    build_pack_summary,
     fmt_bj,
     format_pack_for_prompt,
 )
 
 UTC = timezone.utc
 
-# Next reserved okxlib advisory lock after okx_v3=420240 and okx_review=420241.
+# Advisory lock for okxlib reports (next after okx_v3=420240 and okx_review=420241).
 LOCK = 420242
-REPORT_PROMPT_VERSION = "okx-cycle-report-v1"
+REPORT_PROMPT_VERSION = "okx-cycle-report-v2"
 DEFAULT_WRITER_MODEL = "gemini (advisor agy)"
 LEAD_AUDITOR_MODEL = "lead claude-opus-5-5"
 CLAIM_LEASE_DURATION = timedelta(minutes=30)
@@ -74,8 +78,8 @@ RISE_DRIVER_TAGS: frozenset[str] = frozenset(
         "active_chase_buy",
         "short_squeeze",
         "hybrid_buy_squeeze",
-        "spot_or_external_led",
         "thin_book_spike",
+        "perp_flow_unexplained",
     }
 )
 TOP_SIGNAL_TAGS: frozenset[str] = frozenset(
@@ -110,8 +114,8 @@ TAG_LABELS_ZH: dict[str, str] = {
     "active_chase_buy": "主动追买",
     "short_squeeze": "空头回补逼空",
     "hybrid_buy_squeeze": "追买 + 逼空混合",
-    "spot_or_external_led": "现货/外部主导",
     "thin_book_spike": "薄盘口冲高",
+    "perp_flow_unexplained": "合约数据不足以归因",
     "long_profit_take": "多头止盈退场",
     "distribution_absorption": "挂单吸收派发",
     "short_capitulation": "空头投降爆仓顶",
@@ -121,9 +125,9 @@ TAG_LABELS_ZH: dict[str, str] = {
     "long_liq_cascade": "多头强平冲击",
     "short_attack": "新空单砸盘",
     "squeeze_bounce_bleed": "逼空反抽后阴跌",
-    "retail_contrarian": "账户多数逆势",
-    "retail_fomo_chase": "散户追涨接盘",
-    "whale_retail_diverge": "大户与账户分化",
+    "retail_contrarian": "全部账户多数逆势",
+    "retail_fomo_chase": "全部账户追涨接盘",
+    "whale_retail_diverge": "大户与全部账户分化",
     "broad_consensus_long": "全市场一致偏多",
     "data_insufficient": "数据不足",
 }
@@ -137,34 +141,31 @@ REPORT_WRITER_JSON_SCHEMA: dict[str, Any] = {
         "anomalies",
         "tags",
         "hypotheses",
-        "watch",
+        "post_end_state",
         "data_gaps_note",
     ],
     "properties": {
         "one_liner": {"type": "string"},
         "phases": {
             "type": "array",
+            "maxItems": MAX_PHASES,
             "items": {
                 "type": "object",
                 "additionalProperties": False,
                 "required": [
                     "id",
+                    "label",
                     "start_bj",
                     "end_bj",
-                    "title",
-                    "narrative",
-                    "who_buys",
-                    "who_sells",
+                    "driver",
                     "evidence",
                 ],
                 "properties": {
                     "id": {"type": "string"},
+                    "label": {"type": "string"},
                     "start_bj": {"type": "string"},
                     "end_bj": {"type": "string"},
-                    "title": {"type": "string"},
-                    "narrative": {"type": "string"},
-                    "who_buys": {"type": "string"},
-                    "who_sells": {"type": "string"},
+                    "driver": {"type": "string"},
                     "evidence": {
                         "type": "array",
                         "items": {
@@ -221,70 +222,68 @@ REPORT_WRITER_JSON_SCHEMA: dict[str, Any] = {
             },
         },
         "hypotheses": {"type": "array", "items": {"type": "string"}},
-        "watch": {"type": "array", "items": {"type": "string"}},
+        "post_end_state": {"type": "string"},
         "data_gaps_note": {"type": "string"},
     },
 }
 
 WRITER_SYSTEM_PROMPT = (
     "你是加密货币永续合约一线交易员兼复盘研究员，负责根据程序算好的 OKX 数据包写一份"
-    "「谁在买、谁在卖、谁被清」的简体中文周期复盘笔记。\n\n"
+    "「谁推动了价格、谁在开平仓、谁被清」的简体中文周期复盘笔记。\n\n"
     "写法风格（像交易员复盘笔记，短、准、具体，绝不写空话套话）：\n"
-    "- 一句话总结：直接说清这轮从起涨到见顶再到回落的驱动与结果。\n"
-    "- 逐段复盘（按蓄势/起爆/拉升/见顶/下跌等真实节奏起短标题）："
-    "每段只说谁推动了价格——围绕主动买卖（delta）、持仓币数（oi_coin）开平仓、"
-    "空爆/多爆占成交比、盘口变薄/变厚（含 OBI）、资金费率与基差，"
-    "只引数据包现成数字。\n"
-    "- 如果某段数据不足以判断是谁推动，直接写「数据不足以判断」——"
-    "绝不用「同时开出多单与空单」「被动挂单承接」等套话敷衍"
-    "（除非该段数据包数字确能支撑该具体判断）。\n"
-    "- 现在状态（watch 数组）：交代周期结束后的最新价格、持仓(币)、费率与多空状态，"
-    "不预测、不给交易建议。\n"
-    "- 数据缺口（data_gaps_note）：如实交代缺失项与下限说明。\n\n"
+    "- one_liner：一句话说清这轮从起涨到见顶再到回落的主驱动与结果。\n"
+    "- phases（最多 8 段，严格对应数据包逐段汇总）：每段填 label（如蓄势/起爆/拉升/"
+    "见顶/下跌/震荡）和单个简洁字段 driver——只说谁推动了价格（主动买卖 delta 及占比、"
+    "oi_coin 开平仓、空爆/多爆占成交比、盘口变薄/变厚与 OBI、资金费率/基差）；"
+    "平静横盘段最多写一句短句；若数据不足以判断谁推动，直接写「数据不足以判断」。\n"
+    "- anomalies：仅在某指标确属极端（如分位 >=85% 或 <=15%，且样本 >=10）时写；"
+    "无极端偏离或样本不足直接返回空数组 []。\n"
+    "- hypotheses：合约流已能解释时直接返回空数组 []；只有数据证明不了的推测"
+    "（如现货推动、消息面）才放入并标注推测。\n"
+    "- post_end_state：用一句客观事实交代「结束后状态（截至数据包结束时间）」的价格、"
+    "持仓(币)、费率与多空状态，绝不做未来预测，不写观察建议。\n"
+    "- data_gaps_note：如实披露数据包给出的所有数据缺口、数据来源与下限说明。\n\n"
     "必须严格遵守以下 OKX 硬规则（违反任一条都会被代码校验自动退回）：\n"
-    "1. 只引用数据包里明确给出的数字，绝不自己心算加总多行数据或编造数字。"
-    "一句话总结和现状必须引用数据包「跨阶段汇总」与「最新状态」里的现成数值。\n"
-    "2. phases 数组必须与数据包「逐段汇总」完全一一对应"
-    "（相同的 id、start_bj、end_bj），不得合并、拆分、跳段或修改时间。"
-    "所有时间均为北京时间（UTC+8）。\n"
+    "1. 只引用数据包里明确给出的数字（含预计算倍数与占比），绝不心算加总或编造数字。"
+    "one_liner 与 post_end_state 只引用「跨阶段汇总」与「结束后状态」现成数值。\n"
+    "2. phases 必须与数据包「逐段汇总」完全一一对应（id、start_bj、end_bj），"
+    "不得合并、拆分、跳段或改时间。所有时间均为北京时间（UTC+8）。\n"
     "3. 持仓量一律用币的个数（oi_coin = oi_usd / close），"
     "绝不用美元金额（oi_usd）解释开平仓。\n"
-    "4. 持仓量下降（oi_coin 减少）同时平掉一份多单和一份空单，"
-    "不能单凭持仓下降就断定「多头平仓」或「大户出货」，"
-    "必须结合主动净买（delta）、基差（basis）和大户持仓比（如有）说明。"
-    "同理：oi_coin 下降 + acc/tpos 上升不能证明新多头抄底（空头平仓同样抬高比值）；"
-    "oi_coin 下降 + delta < 0 不能说成空单主动买回平仓；"
-    "oi_coin 上升 + tpos 上升不能单独证明是大户新开多单。\n"
-    "5. account_ls < 1 且 top_position_ls > 1 仅说明平均每户多单量大于空单量，"
-    "绝不能说「大户用杠杆做多」或「高杠杆」；account_ls 统计全部账户，不是仅散户。"
-    "2026-12-13 03:01 UTC 前无 top_position_ls，约 2026-11-08 前无 account_ls；"
-    "缺失就写缺失，绝不编造。\n"
-    "6. 爆仓数据自 2026-11-05 起采集，因 OKX WebSocket 限频推送，一律仅为下限，"
-    "绝不能由爆仓/OI 比例断定「没有强平冲击」；"
-    "2026-12-06（UTC）前约 11% 爆仓延迟到达（标为 liq_lower_bound_strong 强下限），"
-    "必须在 data_gaps_note 明确说明。"
-    "同时区分纯逼空（oi_coin 降或平 + 空爆高）与追买+逼空混合"
-    "（oi_coin 升 + delta 为正 + 空爆高）；"
-    "若爆仓占该段成交额不足 1% 且 oi_coin 上升，不得称为纯逼空或强平瀑布。\n"
-    "7. OKX 资金费率按 8 小时结算，中性基准约 0.01%/8h（合约贴近指数），"
-    "绝不能称为「最低档」「地板」或「底线」（费率可以转负），"
-    "也绝不要写币安或 0.005%/4h。\n"
-    "8. 盘口深度与 OBI 仅自 2026-11-08 12:33 UTC 起采集，此前无盘口数据；"
-    "基数深度 < $1,000 时标为 LOW_BASE，"
-    "深度变化百分比无意义，严禁在正文引用深度变化%。\n"
-    "9. 绝不做未来方向预测（如「后面还会被逼空」「必然继续涨/跌」），绝不给交易建议。\n"
-    "10. anomalies 只从数据包「特征库对比」里的分位数与计数提炼（大白话）；"
-    "tags 必须严格匹配对应阶段数据：无爆仓禁选爆仓/逼空标签，"
-    "无盘口禁选 thin_book_spike，"
-    "上涨段 delta<=0 禁选 active_chase_buy，"
-    "周期最高费率<=0.01% 禁选 long_crowding_exhaustion，"
-    "short_squeeze/short_capitulation/long_liq_cascade 须对应爆仓占该段成交 >=1%。\n"
-    "11. 本系统无现货数据，基差为标记价对指数价基差（bps）。"
-    "数据证明不了的推论（包括现货主导/现货推动、挂单是谁的、消息面）"
-    "一律放进 hypotheses 并明确标注推测，绝不得在正文断定现货主导或现货推动。"
-    "若周期内某小时最高价高于记录的见顶价，必须在正文说明。\n"
-    "12. 必须如实在 data_gaps_note 披露数据包给出的全部数据缺口；"
-    "无爆仓、无盘口或无多空比的阶段不得提及或编造对应数值。"
+    "4. oi_coin 下降同时平掉一份多单和一份空单，"
+    "不能单凭持仓下降断定多头平仓或大户出货，"
+    "须结合主动净买（delta）、基差（basis）和大户持仓比（如有）说明。"
+    "同理：oi_coin 降 + acc/tpos 升不能证明新多头抄底；"
+    "oi_coin 降 + delta < 0 不能说成空单主动买回平仓；"
+    "oi_coin 升 + tpos 升不能单独证明是大户新开多单。\n"
+    "5. account_ls 是「全部账户多空比」（绝不能称作「散户多空比」）；"
+    "top_account_ls 是「大户账户人数多空比」；top_position_ls 来自 1m 实时或"
+    "小时级补种（见数据包 source）。account_ls < 1 且 top_position_ls > 1 仅说明"
+    "平均每户多单量大于空单量，绝不能说「用杠杆做多」或「高杠杆做多」；"
+    "缺失字段只能写缺失，绝不编造。\n"
+    "6. 爆仓数据自 2026-11-05 起采集，因 OKX WebSocket 限频推送，一律仅为下限；"
+    "2026-12-06 00:00 UTC 前约 11% 爆仓延迟到达（标为 liq_lower_bound_strong 强下限），"
+    "必须在 data_gaps_note 说明，且绝不能据此声称「没有爆仓」或「无强平冲击」。"
+    "区分纯逼空（oi_coin 降或平 + 空爆高）"
+    "与追买+逼空混合（oi_coin 升 + delta>0 + 空爆高）；"
+    "若爆仓占成交 <1% 且 oi_coin 上升，不得称为纯逼空或强平瀑布。\n"
+    "7. OKX 资金费率历史结算周期未记录（默认 8h，热门币可缩短至 4h/2h/1h），"
+    "中性基准约 0.01%/8h，绝不能称为「最低档」「地板」或「底线」，"
+    "严禁出现「币安」或「0.005%/4h」。\n"
+    "8. 盘口深度与 OBI 自 2026-11-08 12:33 UTC 起采集，此前无盘口数据；"
+    "基数深度 < $1,000 时标为 LOW_BASE，严禁在该阶段引用深度变化%。\n"
+    "9. 严禁硬性套话「同时开出多单与空单」「被动挂单承接」，"
+    "严禁未来方向预测与交易建议。\n"
+    "10. tags 严格匹配数据：无爆仓禁选爆仓/逼空标签；无盘口禁选 thin_book_spike；"
+    "无成交或 delta<=0 禁选 active_chase_buy；最高费率<=0.01% 禁选 "
+    "long_crowding_exhaustion；short_squeeze/short_capitulation/long_liq_cascade "
+    "须对应爆仓占成交 >=1%；缺大户持仓比禁选 whale_retail_diverge；"
+    "全部账户与大户持仓比都缺失时 crowd_pattern 必须为 data_insufficient。\n"
+    "11. 系统无现货数据，基差为标记价对指数价基差（bps）。"
+    "绝不得在正文断定「现货主导」「现货推动」「现货拉盘」「现货砸盘」"
+    "（只可在 hypotheses 中标注假设）。"
+    "若周期内某小时最高价高于记录见顶价，须在正文说明。\n"
+    "12. 无成交/无爆仓/无盘口/无基差/无多空比的阶段不得引用对应数值。"
     "若附带退回修正清单或领队意见，须逐条落实，但绝不得在报告任何字段"
     "（含 data_gaps_note）提及「上次复核」「上次审核」"
     "「复核发现」「上次退回」等改稿过程。\n\n"
@@ -305,6 +304,9 @@ _FORBIDDEN_PHRASES: tuple[tuple[str, str], ...] = (
     ("费率底线", "funding_floor_trap"),
     ("0.005%/4h", "funding_floor_trap"),
     ("币安", "other"),
+    ("散户多空比", "other"),
+    ("同时开出多单与空单", "boilerplate"),
+    ("被动挂单承接", "boilerplate"),
     ("后面还会被逼空", "forward_prediction"),
     ("接下来一定会", "forward_prediction"),
     ("必然继续", "forward_prediction"),
@@ -325,11 +327,24 @@ _SPOT_OVERCLAIM_PHRASES: tuple[str, ...] = (
     "现货砸盘",
 )
 
-_BOILERPLATE_WARNING_PHRASES: tuple[str, ...] = (
-    "同时开出多单与空单",
-    "被动挂单承接",
+_NO_LIQ_DENIAL_PHRASES: tuple[str, ...] = (
+    "没有爆仓",
+    "无爆仓冲击",
+    "没有强平",
+    "无强平冲击",
 )
 
+_CLICHE_WARNING_PHRASES: tuple[str, ...] = (
+    "多空博弈激烈",
+    "市场情绪高涨",
+    "主力吸筹",
+    "主力洗盘",
+    "筹码交换",
+    "资金进场",
+)
+
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_WS_RE = re.compile(r"\s+")
 _TIMESTAMP_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?\b"
     r"|\b\d{2}-\d{2}\s+\d{2}:\d{2}\b"
@@ -339,7 +354,7 @@ _TIMESTAMP_RE = re.compile(
 _STRUCTURAL_RE = re.compile(
     r"\bP\d+\b"
     r"|第\s*\d+\s*(?:段|个|小时|天|次)"
-    r"|\b(?:10\s*bps?|8h|12h|24h|48h|72h)\b"
+    r"|\b(?:10\s*bps?|1h|2h|4h|8h|12h|24h|48h|72h)\b"
     r"|(?:7|14|30)\s*[日天]"
     r"|1\s*分钟"
     r"|0\.01%"
@@ -352,6 +367,9 @@ _NUMBER_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_])([+-]?\d+(?:\.\d+)?)"
     r"\s*(%|万|亿|k|K|m|M|x|倍|bp|bps)?(?![A-Za-z0-9_])"
 )
+_TRADE_NUM_RE = re.compile(
+    r"(?:主动净买|主动买|主动卖|delta|成交额?)[^，。；;\n]{0,12}\d", re.I
+)
 _LIQ_NUM_RE = re.compile(r"(?:爆仓|空爆|多爆|强平)[^，。；;\n]{0,12}\d")
 _BOOK_NUM_RE = re.compile(
     r"盘口(?:买方|卖方|买盘|卖盘)?(?:\s*10\s*bps?)?\s*(?:深度|OBI)[^，。；;\n]{0,12}\d",
@@ -360,16 +378,17 @@ _BOOK_NUM_RE = re.compile(
 _BOOK_DEPTH_CHG_PCT_RE = re.compile(
     r"(?:盘口|买盘|卖盘|买方|卖方)?深度[^，。；;\n]{0,14}[+-]?\d+(?:\.\d+)?%"
 )
+_BASIS_NUM_RE = re.compile(r"(?:基差|basis)[^，。；;\n]{0,10}[+-]?\d", re.IGNORECASE)
 _TPOS_NUM_RE = re.compile(
     r"(?:大户持仓比|top_position_ls)[^，。；;\n]{0,10}\d", re.IGNORECASE
 )
 _ACC_NUM_RE = re.compile(
-    r"(?:账户多空比|account_ls)[^，。；;\n]{0,10}\d", re.IGNORECASE
+    r"(?:全部账户多空比|账户多空比|account_ls)[^，。；;\n]{0,10}\d", re.IGNORECASE
 )
-
-
-_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_WS_RE = re.compile(r"\s+")
+_TACC_NUM_RE = re.compile(
+    r"(?:大户账户人数多空比|大户账户比|top_account_ls)[^，。；;\n]{0,10}\d",
+    re.IGNORECASE,
+)
 
 
 def sanitize_lead_note(note: str | None) -> str:
@@ -420,10 +439,7 @@ def _decode_json(val: Any) -> Any:
 def _resolve_dsn() -> str:
     try:
         raw = get_settings().database_url
-        if hasattr(raw, "get_secret_value"):
-            val = raw.get_secret_value()
-        else:
-            val = str(raw)
+        val = raw.get_secret_value() if hasattr(raw, "get_secret_value") else str(raw)
         if val:
             return val
     except Exception:
@@ -431,8 +447,42 @@ def _resolve_dsn() -> str:
     return os.environ["DATABASE_URL"]
 
 
+async def invalidate_cycle_report(conn: Any, cycle_id: int) -> None:
+    """Reset any okxlib deep report to ``pending`` on cycle mutation (§3.8).
+
+    Called on all 5 mutation paths: review ``adjust``, ``reject``, ``merge_next``
+    (surviving + absorbed), ``undo_cycle_review``, and ``okx_v3.supersede_cycle``.
+    Fail-soft when ``okxlib.library_cycle_reports`` has not been migrated yet.
+    """
+    has_tbl = await conn.fetchval(
+        "SELECT to_regclass('okxlib.library_cycle_reports') IS NOT NULL"
+    )
+    if not has_tbl:
+        return
+    await conn.execute(
+        """
+        UPDATE okxlib.library_cycle_reports
+        SET status = 'pending',
+            version = version + 1,
+            claim_token = NULL,
+            pack = NULL,
+            report = NULL,
+            markdown = NULL,
+            audit = NULL,
+            lead_note = NULL,
+            auditor_model = NULL,
+            attempts = 0,
+            rewrite_count = 0,
+            claimed_until = NULL,
+            next_at = now(),
+            updated_at = now()
+        WHERE cycle_id = $1
+        """,
+        int(cycle_id),
+    )
+
+
 def _collect_pack_numbers(pack: Mapping[str, Any]) -> list[float]:
-    """Collect all numeric values (and standard unit conversions) from pack."""
     nums: set[float] = set()
 
     def _add(v: float) -> None:
@@ -476,7 +526,6 @@ def _number_matches_pack(
     unit: str,
     pack_nums: Sequence[float],
 ) -> bool:
-    """Return True if a number cited in text matches a pack value within rounding."""
     decimals = len(raw_num_str.split(".", 1)[1]) if "." in raw_num_str else 0
     abs_tol = 0.55 * (10.0 ** (-decimals))
     candidates = [value, abs(value)]
@@ -514,11 +563,21 @@ def _extract_unmatched_numbers(text: str, pack_nums: Sequence[float]) -> list[st
     return bad
 
 
+def _phase_has_trade(phase: Mapping[str, Any]) -> bool:
+    if "has_trade" in phase:
+        return bool(phase["has_trade"])
+    return phase.get("volume_m") is not None
+
+
 def _phase_has_liq(phase: Mapping[str, Any]) -> bool:
+    if "has_liq" in phase:
+        return bool(phase["has_liq"])
     return phase.get("short_liq_k") is not None or phase.get("long_liq_k") is not None
 
 
 def _phase_has_book(phase: Mapping[str, Any]) -> bool:
+    if "has_book" in phase:
+        return bool(phase["has_book"])
     return (
         phase.get("bid_depth_10bps_k") is not None
         or phase.get("ask_depth_10bps_k") is not None
@@ -526,14 +585,34 @@ def _phase_has_book(phase: Mapping[str, Any]) -> bool:
     )
 
 
+def _phase_has_basis(phase: Mapping[str, Any]) -> bool:
+    if "has_basis" in phase:
+        return bool(phase["has_basis"])
+    b = phase.get("basis_bps") or {}
+    return isinstance(b, Mapping) and any(
+        b.get(k) is not None for k in ("start", "end", "mean", "min", "max")
+    )
+
+
 def _phase_has_tpos(phase: Mapping[str, Any]) -> bool:
+    if "has_top_position_ls" in phase:
+        return bool(phase["has_top_position_ls"])
     tp = phase.get("top_position_ls") or {}
     return any(tp.get(k) is not None for k in ("start", "end", "min", "max"))
 
 
 def _phase_has_acc(phase: Mapping[str, Any]) -> bool:
+    if "has_account_ls" in phase:
+        return bool(phase["has_account_ls"])
     acc = phase.get("account_ls") or {}
     return any(acc.get(k) is not None for k in ("start", "end", "min", "max"))
+
+
+def _phase_has_tacc(phase: Mapping[str, Any]) -> bool:
+    if "has_top_account_ls" in phase:
+        return bool(phase["has_top_account_ls"])
+    ta = phase.get("top_account_ls") or {}
+    return any(ta.get(k) is not None for k in ("start", "end", "min", "max"))
 
 
 def _lint_tags_against_pack(
@@ -544,7 +623,7 @@ def _lint_tags_against_pack(
     faults: list[dict[str, str]] = []
     agg = pack.get("aggregates") or {}
     s2t = agg.get("start_to_top") or {}
-    t2l = agg.get("top_to_latest") or {}
+    t2e = agg.get("top_to_end") or agg.get("top_to_latest") or {}
     gaps = pack.get("data_gaps") or {}
     lc = pack.get("library_comparison") or {}
     win = pack.get("window") or {}
@@ -580,10 +659,15 @@ def _lint_tags_against_pack(
     s2t_has_book = (
         bool(s2t["has_book"]) if "has_book" in s2t else bool(gaps.get("has_book"))
     )
-    t2l_has_liq = (
-        bool(t2l["has_liq"])
-        if "has_liq" in t2l
-        else (t2l.get("long_liq_k") is not None)
+    s2t_has_trade = (
+        bool(s2t["has_trade"])
+        if "has_trade" in s2t
+        else (s2t.get("delta_sum_m") is not None)
+    )
+    t2e_has_liq = (
+        bool(t2e["has_liq"])
+        if "has_liq" in t2e
+        else (t2e.get("long_liq_k") is not None)
     )
 
     rising_liq_phases = [p for p in rising_phases if _phase_has_liq(p)]
@@ -597,6 +681,7 @@ def _lint_tags_against_pack(
     rise_tags = tags.get("rise_driver") or []
     top_tags = tags.get("top_signal") or []
     fall_tags = tags.get("fall_driver") or []
+    cp = tags.get("crowd_pattern")
 
     for t in ("short_squeeze", "hybrid_buy_squeeze"):
         if t not in rise_tags:
@@ -632,6 +717,7 @@ def _lint_tags_against_pack(
                     }
                 )
 
+    # thin_book_spike requires has_book (explicitly allowed on LOW_BASE)
     if "thin_book_spike" in rise_tags and not rise_has_book:
         faults.append(
             {
@@ -642,17 +728,15 @@ def _lint_tags_against_pack(
         )
 
     s2t_delta = s2t.get("delta_sum_m")
-    if (
-        "active_chase_buy" in rise_tags
-        and s2t_delta is not None
-        and float(s2t_delta) <= 0.0
+    if "active_chase_buy" in rise_tags and (
+        not s2t_has_trade or s2t_delta is None or float(s2t_delta) <= 0.0
     ):
         faults.append(
             {
                 "category": "tags_mismatch",
                 "location": "tags.rise_driver",
                 "detail": (
-                    f"起涨→见顶主动净买 delta={s2t_delta}M <= 0，"
+                    f"起涨→见顶无成交数据或主动净买 delta={s2t_delta} <= 0，"
                     "禁止选用 active_chase_buy"
                 ),
             }
@@ -705,7 +789,7 @@ def _lint_tags_against_pack(
     for t in ("long_liq_cascade", "squeeze_bounce_bleed"):
         if t not in fall_tags:
             continue
-        if not t2l_has_liq:
+        if not t2e_has_liq:
             faults.append(
                 {
                     "category": "tags_mismatch",
@@ -715,8 +799,8 @@ def _lint_tags_against_pack(
             )
         elif t == "long_liq_cascade":
             fall_share = (
-                float(t2l["long_liq_vol_pct"])
-                if t2l.get("long_liq_vol_pct") is not None
+                float(t2e["long_liq_vol_pct"])
+                if t2e.get("long_liq_vol_pct") is not None
                 else 0.0
             )
             if fall_share < MIN_LIQ_VOL_SHARE_PCT:
@@ -732,6 +816,29 @@ def _lint_tags_against_pack(
                     }
                 )
 
+    # Crowd pattern gates (§2.2)
+    has_acc = bool(gaps.get("has_account_ls"))
+    has_tpos = bool(gaps.get("has_top_position_ls"))
+    if not has_acc and not has_tpos and cp != "data_insufficient":
+        faults.append(
+            {
+                "category": "tags_mismatch",
+                "location": "tags.crowd_pattern",
+                "detail": (
+                    "全部账户多空比与大户持仓比均缺失，"
+                    "crowd_pattern 必须为 data_insufficient"
+                ),
+            }
+        )
+    if cp == "whale_retail_diverge" and not has_tpos:
+        faults.append(
+            {
+                "category": "tags_mismatch",
+                "location": "tags.crowd_pattern",
+                "detail": "缺少大户持仓比数据，禁止选用 whale_retail_diverge",
+            }
+        )
+
     return faults
 
 
@@ -743,7 +850,7 @@ def _collect_text_entries(report: Mapping[str, Any]) -> list[tuple[str, str]]:
             if not isinstance(p_rep, Mapping):
                 continue
             pid = str(p_rep.get("id") or "?")
-            for k in ("title", "narrative", "who_buys", "who_sells"):
+            for k in ("label", "driver"):
                 if p_rep.get(k):
                     text_entries.append((f"{pid}.{k}", str(p_rep[k])))
             for idx, ev in enumerate(p_rep.get("evidence") or ()):
@@ -755,9 +862,8 @@ def _collect_text_entries(report: Mapping[str, Any]) -> list[tuple[str, str]]:
                 text_entries.append((f"anomalies[{idx}].metric", str(anom["metric"])))
             if anom.get("summary"):
                 text_entries.append((f"anomalies[{idx}]", str(anom["summary"])))
-    for idx, w in enumerate(report.get("watch") or ()):
-        if w:
-            text_entries.append((f"watch[{idx}]", str(w)))
+    if report.get("post_end_state"):
+        text_entries.append(("post_end_state", str(report["post_end_state"])))
     for idx, h in enumerate(report.get("hypotheses") or ()):
         if h:
             text_entries.append((f"hypotheses[{idx}]", str(h)))
@@ -785,7 +891,7 @@ def lint_report(
         "anomalies",
         "tags",
         "hypotheses",
-        "watch",
+        "post_end_state",
         "data_gaps_note",
     )
     for field in required:
@@ -806,6 +912,17 @@ def lint_report(
                 "category": "other",
                 "location": "one_liner",
                 "detail": "one_liner 不能为空",
+            }
+        )
+    if (
+        not isinstance(report["post_end_state"], str)
+        or not report["post_end_state"].strip()
+    ):
+        faults.append(
+            {
+                "category": "other",
+                "location": "post_end_state",
+                "detail": "post_end_state 不能为空",
             }
         )
 
@@ -849,6 +966,22 @@ def lint_report(
                             f"实际为 {p_rep.get('id')} "
                             f"{p_rep.get('start_bj')}→{p_rep.get('end_bj')}"
                         ),
+                    }
+                )
+            if not isinstance(p_rep.get("label"), str) or not p_rep["label"].strip():
+                faults.append(
+                    {
+                        "category": "other",
+                        "location": f"{p_pack['id']}.label",
+                        "detail": "阶段 label 不能为空",
+                    }
+                )
+            if not isinstance(p_rep.get("driver"), str) or not p_rep["driver"].strip():
+                faults.append(
+                    {
+                        "category": "other",
+                        "location": f"{p_pack['id']}.driver",
+                        "detail": "阶段 driver 不能为空（可写「数据不足以判断」）",
                     }
                 )
 
@@ -904,8 +1037,14 @@ def lint_report(
     # OKX data quality & gap disclosures
     dq = set(pack.get("data_quality") or ())
     gaps_note = str(report.get("data_gaps_note") or "")
+    has_trade_gap = "no_trade" in dq or any(
+        x.startswith("no_trade_before:") for x in dq
+    )
     has_liq_gap = "no_liq" in dq or any(x.startswith("no_liq_before:") for x in dq)
     has_book_gap = "no_book" in dq or any(x.startswith("no_book_before:") for x in dq)
+    has_basis_gap = "no_basis" in dq or any(
+        x.startswith("no_basis_before:") for x in dq
+    )
     has_acc_gap = "no_account_ls" in dq or any(
         x.startswith("no_account_ls_before:") for x in dq
     )
@@ -913,6 +1052,16 @@ def lint_report(
         x.startswith("no_top_position_ls_before:") for x in dq
     )
 
+    if has_trade_gap and not any(
+        tok in gaps_note for tok in ("成交", "主动买卖", "delta")
+    ):
+        faults.append(
+            {
+                "category": "other",
+                "location": "data_gaps_note",
+                "detail": "数据包标记成交/主动买卖缺失，但 data_gaps_note 未披露",
+            }
+        )
     if has_liq_gap and "爆仓" not in gaps_note:
         faults.append(
             {
@@ -956,6 +1105,14 @@ def lint_report(
                 ),
             }
         )
+    if has_basis_gap and "基差" not in gaps_note and "basis" not in gaps_note.lower():
+        faults.append(
+            {
+                "category": "other",
+                "location": "data_gaps_note",
+                "detail": "数据包标记基差缺失，但 data_gaps_note 未披露基差缺失",
+            }
+        )
     if (
         has_acc_gap
         and "账户多空" not in gaps_note
@@ -965,7 +1122,7 @@ def lint_report(
             {
                 "category": "other",
                 "location": "data_gaps_note",
-                "detail": "数据包标记账户多空比缺失，但 data_gaps_note 未披露",
+                "detail": "数据包标记全部账户多空比缺失，但 data_gaps_note 未披露",
             }
         )
     if (
@@ -989,7 +1146,7 @@ def lint_report(
             {
                 "category": "other",
                 "location": "data_gaps_note",
-                "detail": "数据包标记 no_tacc，但 data_gaps_note 未披露大户账户比",
+                "detail": "数据包标记 no_tacc，但 data_gaps_note 未披露大户账户人数比",
             }
         )
     if "hourly_only" in dq and "小时" not in gaps_note:
@@ -1017,11 +1174,6 @@ def lint_report(
     pack_nums = _collect_pack_numbers(pack)
     pack_by_id = {str(p["id"]): p for p in pack_phases}
     gaps = pack.get("data_gaps") or {}
-    is_light = pack.get("mode") == "light"
-    cycle_has_liq = (not is_light) and bool(gaps.get("has_liq"))
-    cycle_has_book = (not is_light) and bool(gaps.get("has_book"))
-    cycle_has_tpos = bool(gaps.get("has_top_position_ls"))
-    cycle_has_acc = bool(gaps.get("has_account_ls"))
 
     for loc, txt in text_entries:
         for phrase, cat in _FORBIDDEN_PHRASES:
@@ -1048,18 +1200,51 @@ def lint_report(
                     )
             phase_id = loc.split(".", 1)[0]
             p_pack = pack_by_id.get(phase_id)
-            loc_has_liq = (not is_light) and (
-                _phase_has_liq(p_pack) if p_pack is not None else cycle_has_liq
+            loc_has_trade = (
+                _phase_has_trade(p_pack)
+                if p_pack is not None
+                else bool(gaps.get("has_trade", True))
             )
-            loc_has_book = (not is_light) and (
-                _phase_has_book(p_pack) if p_pack is not None else cycle_has_book
+            loc_has_liq = (
+                _phase_has_liq(p_pack)
+                if p_pack is not None
+                else bool(gaps.get("has_liq"))
+            )
+            loc_has_book = (
+                _phase_has_book(p_pack)
+                if p_pack is not None
+                else bool(gaps.get("has_book"))
+            )
+            loc_has_basis = (
+                _phase_has_basis(p_pack)
+                if p_pack is not None
+                else bool(gaps.get("has_basis", True))
             )
             loc_has_tpos = (
-                _phase_has_tpos(p_pack) if p_pack is not None else cycle_has_tpos
+                _phase_has_tpos(p_pack)
+                if p_pack is not None
+                else bool(gaps.get("has_top_position_ls"))
             )
             loc_has_acc = (
-                _phase_has_acc(p_pack) if p_pack is not None else cycle_has_acc
+                _phase_has_acc(p_pack)
+                if p_pack is not None
+                else bool(gaps.get("has_account_ls"))
             )
+            loc_has_tacc = (
+                _phase_has_tacc(p_pack)
+                if p_pack is not None
+                else bool(gaps.get("has_top_account_ls"))
+            )
+            if not loc_has_trade and _TRADE_NUM_RE.search(txt):
+                faults.append(
+                    {
+                        "category": "missing_metric_claim",
+                        "location": loc,
+                        "detail": (
+                            "该阶段无成交/主动买卖数据，不得引用成交或 delta 数值"
+                        ),
+                    }
+                )
             if not loc_has_liq and _LIQ_NUM_RE.search(txt):
                 faults.append(
                     {
@@ -1068,6 +1253,16 @@ def lint_report(
                         "detail": "该阶段无爆仓数据，不得引用爆仓数值",
                     }
                 )
+            if p_pack is not None and p_pack.get("liq_lower_bound_strong"):
+                for deny in _NO_LIQ_DENIAL_PHRASES:
+                    if deny in txt:
+                        faults.append(
+                            {
+                                "category": "liq_overclaim",
+                                "location": loc,
+                                "detail": f"12-06 前爆仓为强下限，禁止断定「{deny}」",
+                            }
+                        )
             if not loc_has_book and _BOOK_NUM_RE.search(txt):
                 faults.append(
                     {
@@ -1078,7 +1273,7 @@ def lint_report(
                 )
             if (
                 p_pack is not None
-                and p_pack.get("book_depth_low_base")
+                and p_pack.get("book_low_base")
                 and _BOOK_DEPTH_CHG_PCT_RE.search(txt)
             ):
                 faults.append(
@@ -1088,6 +1283,14 @@ def lint_report(
                         "detail": (
                             "该阶段盘口基数 < $1,000（LOW_BASE），不得引用深度变化%"
                         ),
+                    }
+                )
+            if not loc_has_basis and _BASIS_NUM_RE.search(txt):
+                faults.append(
+                    {
+                        "category": "missing_metric_claim",
+                        "location": loc,
+                        "detail": "该阶段无基差数据，不得引用基差数值",
                     }
                 )
             if not loc_has_tpos and _TPOS_NUM_RE.search(txt):
@@ -1105,8 +1308,16 @@ def lint_report(
                     {
                         "category": "missing_metric_claim",
                         "location": loc,
+                        "detail": "该阶段无全部账户多空比数据，不得编造或引用该数值",
+                    }
+                )
+            if not loc_has_tacc and _TACC_NUM_RE.search(txt):
+                faults.append(
+                    {
+                        "category": "missing_metric_claim",
+                        "location": loc,
                         "detail": (
-                            "该阶段无账户多空比数据，不得编造或引用账户多空比数值"
+                            "该阶段无大户账户人数多空比数据，不得编造或引用该数值"
                         ),
                     }
                 )
@@ -1131,49 +1342,85 @@ def collect_lint_warnings(
     pack: Mapping[str, Any],
     report: Mapping[str, Any] | None,
 ) -> list[str]:
-    """Return soft audit cues for the lead Claude without blocking lint pass."""
+    """Return non-blocking audit cues for lead Claude in ``--list-written``."""
     if not isinstance(report, Mapping):
         return []
     warnings: list[str] = []
     entries = _collect_text_entries(report)
     combined = "\n".join(txt for _, txt in entries)
+    pack_by_id = {str(p["id"]): p for p in (pack.get("phases") or ())}
 
-    for phrase in _BOILERPLATE_WARNING_PHRASES:
+    for phrase in _CLICHE_WARNING_PHRASES:
         locs = [loc for loc, txt in entries if phrase in txt]
         if locs:
             warnings.append(
-                f"套话核查：出现「{phrase}」（{', '.join(locs[:3])}），"
-                "请确认该段数字是否确能支撑"
+                f"套话提醒：出现「{phrase}」（{', '.join(locs[:3])}），请核查是否空话"
             )
 
+    # Warn on 「获利盘回吐」 when phase OI did not drop (§4.4)
+    for ph in report.get("phases") or ():
+        if not isinstance(ph, Mapping):
+            continue
+        pid = str(ph.get("id") or "")
+        drv = str(ph.get("driver") or "")
+        p_pack = pack_by_id.get(pid)
+        if "获利盘回吐" in drv and p_pack is not None:
+            oic_chg = (p_pack.get("oi_coin") or {}).get("chg_pct")
+            if oic_chg is None or float(oic_chg) >= 0.0:
+                warnings.append(
+                    f"过度归因：{pid} 写「获利盘回吐」但 oi_coin 未下降 ({oic_chg}%)"
+                )
+        if len(drv) > 260:
+            warnings.append(f"篇幅偏长：{pid} driver 共 {len(drv)} 字，建议精简")
+
+    # §2.6: cycle_high_exceeds_top not mentioned
     win = pack.get("window") or {}
     if win.get("cycle_high_exceeds_top") and win.get("cycle_max_high") is not None:
         max_hi_s = str(win["cycle_max_high"])
         if max_hi_s not in combined:
             warnings.append(
-                f"遗漏插针高点：周期内最高小时价 {max_hi_s} "
+                f"遗漏插针高点：周期最高小时价 {max_hi_s}"
                 f"（{win.get('cycle_max_high_at')}）高于记录顶价但正文未提及"
             )
 
-    swings = (pack.get("major_events") or {}).get("oi_coin_swings_gt10pct") or []
+    # §2.6: major single-hour OI swing or top liq hour not mentioned
+    me = pack.get("major_events") or {}
+    swings = me.get("oi_coin_swings_gt10pct") or []
     if swings:
-        top_swing = swings[0]
-        at_bj = str(top_swing.get("at_bj") or "")
-        chg_s = str(abs(float(top_swing.get("chg_pct") or 0)))
+        top_sw = swings[0]
+        at_bj = str(top_sw.get("at_bj") or "")
+        chg_s = str(abs(float(top_sw.get("chg_pct") or 0)))
         if at_bj and at_bj not in combined and chg_s not in combined:
             warnings.append(
                 f"遗漏关键事件：最大单小时持仓(币)变动 "
-                f"{at_bj} ({top_swing.get('chg_pct'):+.1f}%) 未在正文提及"
+                f"{at_bj} ({top_sw.get('chg_pct'):+.1f}%) 未在正文提及"
+            )
+    top_sliq = (me.get("top_short_liq_hours") or [])[:1]
+    if top_sliq:
+        e = top_sliq[0]
+        if (
+            str(e.get("short_liq_k")) not in combined
+            and str(e.get("at_bj")) not in combined
+        ):
+            warnings.append(
+                f"遗漏爆仓峰值：最大单小时空爆 {e['at_bj']} "
+                f"{e['short_liq_k']}k 未在正文提及"
             )
 
-    for ph in report.get("phases") or ():
-        if isinstance(ph, Mapping):
-            nar = str(ph.get("narrative") or "")
-            if len(nar) > 350:
+    # §2.6: cohort reviewed_count < 10 while anomalies cites percentiles
+    reviewed_n = int((pack.get("library_comparison") or {}).get("reviewed_count") or 0)
+    if reviewed_n < 10:
+        for anom in report.get("anomalies") or ():
+            if not isinstance(anom, Mapping):
+                continue
+            summ = str(anom.get("summary") or "")
+            if any(tok in summ for tok in ("分位", "最极端", "排第", "前 ")):
                 warnings.append(
-                    f"篇幅偏长：{ph.get('id')} 正文 {len(nar)} 字，"
-                    "建议保持交易笔记简洁"
+                    f"样本偏小：已审核样本仅 {reviewed_n} 个（<10），"
+                    "anomalies 不宜过度强调分位"
                 )
+                break
+
     return warnings
 
 
@@ -1197,51 +1444,38 @@ def render_report_markdown(
     report: Mapping[str, Any],
 ) -> str:
     """Render structured OKX report JSON + pack summaries into clean Markdown."""
-    mode_tag = " · 轻量模式" if pack.get("mode") == "light" else ""
+    post = (pack.get("aggregates") or {}).get("post_end_state") or {}
+    end_bj = post.get("as_of_bj") or (pack.get("window") or {}).get("end_bj") or ""
     lines: list[str] = [
-        f"# {pack['coin']} 周期深度报告 · 周期 {pack['cycle_id']} · 已结束{mode_tag}",
-        "时间均为北京时间（UTC+8）。数字全部由程序从 OKX 1 分钟/小时特征算出；"
+        f"# {pack['coin']} 周期深度报告 · 周期 {pack['cycle_id']} · 已结束",
+        "时间均为北京时间（UTC+8）。数字全部由程序从 OKX 特征表算出；"
         "持仓量一律按「币的个数」（oi_coin = oi_usd ÷ 价格）计，不用美元金额。",
+        "",
+        "## 一句话",
+        str(report.get("one_liner") or "").strip(),
     ]
 
-    lines.extend(["", "## 一句话", str(report.get("one_liner") or "").strip()])
-
     pack_by_id = {p["id"]: p for p in pack.get("phases") or ()}
-    lines.extend(
-        [
-            "",
-            "## 逐段走势（时间连续，不跳段）",
-            "| 阶段 | 时间 | 价格 | 持仓（币） | 谁在买、谁在卖 |",
-            "|---|---|---|---|---|",
-        ]
-    )
+    lines.extend(["", "## 逐段走势"])
     for ph in report.get("phases") or ():
         pid = ph.get("id")
         p_pack = pack_by_id.get(pid)
         px_cell = _format_phase_price_cell(p_pack) if p_pack else "—"
         oi_cell = _format_phase_oi_cell(p_pack) if p_pack else "—"
+        label = str(ph.get("label") or "").strip()
         time_cell = f"{ph.get('start_bj', '')}–{ph.get('end_bj', '')}"
-        title_cell = f"{pid} {ph.get('title', '')}".strip()
-        body_parts = [str(ph.get("narrative") or "").strip()]
-        who_b = str(ph.get("who_buys") or "").strip()
-        who_s = str(ph.get("who_sells") or "").strip()
-        if who_b:
-            body_parts.append(f"买方：{who_b}")
-        if who_s:
-            body_parts.append(f"卖方：{who_s}")
-        body_cell = " ".join(part for part in body_parts if part).replace("|", "｜")
+        driver = str(ph.get("driver") or "").strip()
         lines.append(
-            f"| {title_cell} | {time_cell} | {px_cell} | {oi_cell} | {body_cell} |"
+            f"- **{pid} {label}**（{time_cell}）｜价 {px_cell}｜持仓 {oi_cell}"
         )
+        lines.append(f"  {driver}")
 
-    reviewed_n = (pack.get("library_comparison") or {}).get("reviewed_count", 0)
-    lines.extend(["", f"## 和特征库 {reviewed_n} 个已审核周期比，哪里反常"])
     anomalies = report.get("anomalies") or []
     if anomalies:
+        reviewed_n = (pack.get("library_comparison") or {}).get("reviewed_count", 0)
+        lines.extend(["", f"## 和特征库 {reviewed_n} 个已审核周期比，哪里反常"])
         for item in anomalies:
             lines.append(f"- **{item.get('metric', '')}**：{item.get('summary', '')}")
-    else:
-        lines.append("- 各项主要指标均处于特征库常见区间，无明显极端偏离。")
 
     tags = report.get("tags") or {}
     lines.extend(["", "## 原因标签"])
@@ -1262,11 +1496,8 @@ def render_report_markdown(
         for h in hyps:
             lines.append(f"- {h}")
 
-    watch = report.get("watch") or []
-    if watch:
-        lines.extend(["", "## 现在状态"])
-        for w in watch:
-            lines.append(f"- {w}")
+    post_heading = f"## 结束后状态（截至 {end_bj}）" if end_bj else "## 结束后状态"
+    lines.extend(["", post_heading, str(report.get("post_end_state") or "").strip()])
 
     gaps_note = str(report.get("data_gaps_note") or "").strip() or "无"
     lines.extend(["", "## 数据缺口", gaps_note])
@@ -1355,7 +1586,10 @@ SELECT
     r.rewrite_count AS report_rewrite_count,
     r.claimed_until AS report_claimed_until,
     {BOUNDS_DRIFT_EXPR} AS bounds_drifted,
-    (r.lead_note IS NOT NULL AND btrim(r.lead_note) <> '') AS has_lead_note,
+    (
+        coalesce(r.rewrite_count, 0) > 0
+        OR (r.lead_note IS NOT NULL AND btrim(r.lead_note) <> '')
+    ) AS is_rewrite,
     (coalesce(r.attempts, 0) > 0) AS is_lint_retry,
     (c.start_at >= $4::timestamptz) AS is_rich_era
 FROM okxlib.library_cycles c
@@ -1380,7 +1614,7 @@ WHERE {ELIGIBLE_CYCLE_WHERE}
       OR {BOUNDS_DRIFT_EXPR}
   )
 ORDER BY
-    has_lead_note DESC,
+    is_rewrite DESC,
     is_lint_retry DESC,
     is_rich_era DESC,
     c.trigger_at DESC,
@@ -1403,6 +1637,8 @@ SELECT
     r.audit,
     r.writer_model,
     r.rewrite_count,
+    r.attempts,
+    r.lead_note,
     r.updated_at
 FROM okxlib.library_cycle_reports r
 JOIN okxlib.library_cycles c ON c.id = r.cycle_id
@@ -1485,7 +1721,7 @@ async def export_report_tasks(
                 now_utc,
                 target_ids,
                 int(limit),
-                OKX_TOP_POS_LS_START,
+                OKX_TOP_POS_LS_1M_START,
             )
             for row in rows:
                 cycle = dict(row)
@@ -1526,12 +1762,12 @@ async def export_report_tasks(
                 if bounds_drifted:
                     new_version += 1
 
-                task_id = f"okxrep-{cid}-{uuid4().hex[:12]}"
+                claim_token = f"okxrep-{cid}-{uuid4().hex[:12]}"
 
                 await conn.execute(
                     """
                     INSERT INTO okxlib.library_cycle_reports (
-                        cycle_id, version, status, mode, task_id, pack,
+                        cycle_id, version, status, mode, claim_token, pack,
                         prompt_version, attempts, rewrite_count, claimed_until,
                         next_at, last_cycle_start_at, last_cycle_extreme_at,
                         last_cycle_end_at, last_cycle_extreme_price,
@@ -1547,7 +1783,7 @@ async def export_report_tasks(
                     SET version = EXCLUDED.version,
                         status = 'running',
                         mode = EXCLUDED.mode,
-                        task_id = EXCLUDED.task_id,
+                        claim_token = EXCLUDED.claim_token,
                         pack = EXCLUDED.pack,
                         prompt_version = EXCLUDED.prompt_version,
                         attempts = CASE
@@ -1578,7 +1814,7 @@ async def export_report_tasks(
                     cid,
                     new_version,
                     pack["mode"],
-                    task_id,
+                    claim_token,
                     json.dumps(pack, allow_nan=False),
                     REPORT_PROMPT_VERSION,
                     lease_until,
@@ -1604,7 +1840,7 @@ async def export_report_tasks(
                     {
                         "cycle_id": cid,
                         "symbol": str(cycle["symbol"]),
-                        "task_id": task_id,
+                        "task_id": claim_token,
                         "prompt_version": REPORT_PROMPT_VERSION,
                         "system_prompt": WRITER_SYSTEM_PROMPT,
                         "user_prompt": build_writer_prompt(
@@ -1651,8 +1887,8 @@ async def apply_report_responses(
                     skipped += 1
                     continue
 
-                stored_task_id = row["task_id"]
-                if stored_task_id and str(item_task_id or "") != str(stored_task_id):
+                stored_token = row["claim_token"]
+                if not stored_token or str(item_task_id or "") != str(stored_token):
                     skipped += 1
                     continue
 
@@ -1677,7 +1913,7 @@ async def apply_report_responses(
                     await conn.execute(
                         "UPDATE okxlib.library_cycle_reports "
                         "SET status = $2, attempts = $3, claimed_until = NULL, "
-                        "    task_id = NULL, next_at = $4, audit = $5::jsonb, "
+                        "    claim_token = NULL, next_at = $4, audit = $5::jsonb, "
                         "    writer_model = $6, updated_at = $4 "
                         "WHERE id = $1",
                         row["id"],
@@ -1711,7 +1947,7 @@ async def apply_report_responses(
                         "SET status = 'written', report = $2::jsonb, "
                         "    markdown = $3, audit = $4::jsonb, "
                         "    writer_model = $5, claimed_until = NULL, "
-                        "    task_id = NULL, attempts = 0, updated_at = $6 "
+                        "    claim_token = NULL, attempts = 0, updated_at = $6 "
                         "WHERE id = $1",
                         row["id"],
                         json.dumps(resp, ensure_ascii=False),
@@ -1735,17 +1971,17 @@ async def list_written_reports(
     *,
     cycle_ids: Sequence[int] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return all ``written`` reports awaiting lead audit."""
+    """Return ``written`` reports with ``pack_summary`` for lead Claude audit."""
     target_ids = [int(cid) for cid in cycle_ids] if cycle_ids else None
     async with _acquire(db) as conn:
         rows = await conn.fetch(LIST_WRITTEN_SQL, target_ids)
 
     items: list[dict[str, Any]] = []
     for r in rows:
+        pack = _decode_json(r["pack"]) or {}
         audit = _decode_json(r["audit"]) or {}
         warnings = audit.get("warnings")
         if not isinstance(warnings, list):
-            pack = _decode_json(r["pack"]) or {}
             rep = _decode_json(r["report"])
             warnings = collect_lint_warnings(pack, rep)
         start_at = r["start_at"]
@@ -1773,12 +2009,35 @@ async def list_written_reports(
                 ),
                 "markdown": str(r["markdown"] or ""),
                 "lint_warnings": list(warnings),
+                "pack_summary": build_pack_summary(pack),
                 "writer_model": r["writer_model"],
                 "rewrite_count": int(r["rewrite_count"] or 0),
+                "attempts": int(r["attempts"] or 0),
+                "lead_note": r["lead_note"],
                 "updated_at": _iso(r["updated_at"]),
             }
         )
     return items
+
+
+async def show_report_pack(db: Any, cycle_id: int) -> dict[str, Any] | None:
+    """Return stored pack (or freshly built pack) for a single cycle."""
+    async with _acquire(db) as conn:
+        row = await conn.fetchrow(
+            "SELECT pack FROM okxlib.library_cycle_reports WHERE cycle_id = $1",
+            int(cycle_id),
+        )
+        if row is not None and row["pack"] is not None:
+            pack = _decode_json(row["pack"])
+            if isinstance(pack, Mapping):
+                return dict(pack)
+        cycle = await conn.fetchrow(
+            "SELECT * FROM okxlib.library_cycles WHERE id = $1",
+            int(cycle_id),
+        )
+        if cycle is None:
+            return None
+        return await build_okx_report_pack(conn, dict(cycle))
 
 
 async def approve_reports(
@@ -1803,7 +2062,7 @@ async def approve_reports(
                 SET status = 'passed',
                     auditor_model = $2,
                     claimed_until = NULL,
-                    task_id = NULL,
+                    claim_token = NULL,
                     lead_note = NULL,
                     audit = coalesce(audit, '{}'::jsonb) || jsonb_build_object(
                         'lead_verdict', 'pass',
@@ -1833,7 +2092,11 @@ async def flag_reports(
     *,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Flag reports back to ``pending`` with ``rewrite_count + 1`` and lead note."""
+    """Flag ``written``/``passed`` reports back to ``pending`` (§3.5).
+
+    Increments ``rewrite_count``, resets ``attempts = 0``, clears prior lint
+    errors and ``claimed_until``/``claim_token``, and stores ``lead_note``.
+    """
     ids = [int(cid) for cid in cycle_ids]
     clean_note = sanitize_lead_note(note)
     if not clean_note:
@@ -1842,6 +2105,17 @@ async def flag_reports(
         return {"flagged": [], "skipped": [], "note": clean_note}
     now_utc = _as_utc(now) if now is not None else datetime.now(UTC)
     flagged_iso = now_utc.isoformat()
+    audit_payload = json.dumps(
+        {
+            "stage": "lead_flag",
+            "verdict": "fail",
+            "faults": [],
+            "lead_verdict": "flag",
+            "lead_note": clean_note,
+            "flagged_at": flagged_iso,
+        },
+        ensure_ascii=False,
+    )
     async with _acquire(db) as conn:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock($1)", LOCK)
@@ -1853,21 +2127,18 @@ async def flag_reports(
                     attempts = 0,
                     lead_note = $2,
                     claimed_until = NULL,
-                    task_id = NULL,
+                    claim_token = NULL,
                     next_at = $3,
-                    audit = coalesce(audit, '{}'::jsonb) || jsonb_build_object(
-                        'lead_verdict', 'flag',
-                        'lead_note', $2::text,
-                        'flagged_at', $4::text
-                    ),
+                    audit = $4::jsonb,
                     updated_at = $3
                 WHERE cycle_id = ANY($1::bigint[])
+                  AND status IN ('written', 'passed')
                 RETURNING cycle_id
                 """,
                 ids,
                 clean_note,
                 now_utc,
-                flagged_iso,
+                audit_payload,
             )
     flagged_set = {int(r["cycle_id"]) for r in rows}
     return {
@@ -1883,7 +2154,7 @@ async def release_report_claims(
     *,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Release running/claimed okxlib report rows back to ``pending`` safely."""
+    """Release running/claimed rows back to ``pending`` without changing attempts."""
     now_utc = _as_utc(now) if now is not None else datetime.now(UTC)
     target_ids = [int(cid) for cid in cycle_ids] if cycle_ids else None
     async with _acquire(db) as conn:
@@ -1897,17 +2168,17 @@ async def release_report_claims(
                         ELSE status
                     END,
                     claimed_until = NULL,
-                    task_id = NULL,
+                    claim_token = NULL,
                     updated_at = $2
                 WHERE ($1::bigint[] IS NULL OR cycle_id = ANY($1::bigint[]))
                   AND (status = 'running' OR claimed_until IS NOT NULL)
-                RETURNING cycle_id, status
+                RETURNING cycle_id
                 """,
                 target_ids,
                 now_utc,
             )
     released = [int(r["cycle_id"]) for r in rows]
-    return {"released": len(released), "cycle_ids": released}
+    return {"released": released}
 
 
 async def get_report_status(
@@ -1971,7 +2242,7 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=int,
         default=None,
         metavar="N",
-        help="claim up to N eligible okxlib cycles and print JSON task list to stdout",
+        help="claim up to N eligible okxlib cycles and print JSON list to stdout",
     )
     parser.add_argument(
         "--lease-minutes",
@@ -1996,6 +2267,13 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--list-written",
         action="store_true",
         help="print JSON list of written reports awaiting lead audit",
+    )
+    parser.add_argument(
+        "--show-pack",
+        type=int,
+        default=None,
+        metavar="ID",
+        help="print formatted pack for cycle ID to stdout for lead inspection",
     )
     parser.add_argument(
         "--approve",
@@ -2036,6 +2314,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
             args.export is not None,
             args.apply_responses is not None,
             args.list_written,
+            args.show_pack is not None,
             args.approve is not None,
             args.flag is not None,
             args.release is not None,
@@ -2045,7 +2324,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
     if actions != 1:
         sys.stderr.write(
             "Specify exactly one action: --export, --apply-responses, "
-            "--list-written, --approve, --flag, --release, or --status\n"
+            "--list-written, --show-pack, --approve, --flag, --release, or --status\n"
         )
         return 2
 
@@ -2085,6 +2364,13 @@ async def _run_cli(args: argparse.Namespace) -> int:
         if args.list_written:
             rows = await list_written_reports(pool, cycle_ids=target_ids)
             print(json.dumps(rows, ensure_ascii=False))
+            return 0
+        if args.show_pack is not None:
+            pack = await show_report_pack(pool, args.show_pack)
+            if pack is None:
+                sys.stderr.write(f"cycle {args.show_pack} not found\n")
+                return 1
+            print(format_pack_for_prompt(pack))
             return 0
         if args.approve is not None:
             ids = parse_cycle_ids(args.approve) or []
