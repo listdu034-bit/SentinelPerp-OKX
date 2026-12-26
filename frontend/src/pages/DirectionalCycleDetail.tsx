@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Fragment, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useParams } from 'react-router-dom';
 import { m2Http } from '../m2';
@@ -7,14 +7,21 @@ import { CycleTypeTag, ReviewStateTag } from './DirectionalCycles';
 import {
   coin,
   duration,
+  hasStructuredReport,
   number,
+  parseReportMarkdown,
   percent,
   phases,
   type Phase,
   type V3BarTf,
   type V3CycleBarsResponse,
   type V3CycleDetail,
+  type V3CycleReportResponse,
   type V3FeedbackResponse,
+  type V3ReportAnomaly,
+  type V3ReportEvidence,
+  type V3ReportPhase,
+  type V3StructuredReport,
 } from '../signal/directionalCycles';
 import { libraryGet } from '../signal/library';
 import { localMinute } from '../signal/data';
@@ -40,6 +47,377 @@ const columns = [
   '买卖比',
   'OBI',
 ];
+
+function renderInlineMarkdown(text: string): ReactNode[] {
+  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return tokens.map((token, idx) => {
+    if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
+      return <strong key={idx}>{token.slice(2, -2)}</strong>;
+    }
+    if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
+      return <code key={idx}>{token.slice(1, -1)}</code>;
+    }
+    return <Fragment key={idx}>{token}</Fragment>;
+  });
+}
+
+function renderMarkdownBlocks(body: string): ReactNode[] {
+  const lines = body.split('\n');
+  const nodes: ReactNode[] = [];
+  let para: string[] = [];
+  let listItems: string[] = [];
+  let listOrdered = false;
+  let quoteLines: string[] = [];
+  let keyIdx = 0;
+
+  const flushPara = () => {
+    if (!para.length) return;
+    nodes.push(
+      <p key={`p-${keyIdx++}`}>{renderInlineMarkdown(para.join('\n'))}</p>,
+    );
+    para = [];
+  };
+  const flushList = () => {
+    if (!listItems.length) return;
+    const Tag = listOrdered ? 'ol' : 'ul';
+    nodes.push(
+      <Tag key={`l-${keyIdx++}`} className="cycle-report-list">
+        {listItems.map((item, i) => (
+          <li key={i}>{renderInlineMarkdown(item)}</li>
+        ))}
+      </Tag>,
+    );
+    listItems = [];
+  };
+  const flushQuote = () => {
+    if (!quoteLines.length) return;
+    nodes.push(
+      <blockquote key={`q-${keyIdx++}`} className="cycle-report-quote">
+        {renderInlineMarkdown(quoteLines.join('\n'))}
+      </blockquote>,
+    );
+    quoteLines = [];
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      flushPara();
+      flushList();
+      flushQuote();
+      continue;
+    }
+    const subMatch = /^#{3,4}\s+(.+)$/.exec(line);
+    if (subMatch) {
+      flushPara();
+      flushList();
+      flushQuote();
+      nodes.push(
+        <h4 key={`h-${keyIdx++}`} className="cycle-report-subheading">
+          {renderInlineMarkdown(subMatch[1].trim())}
+        </h4>,
+      );
+      continue;
+    }
+    const ulMatch = /^[-*]\s+(.+)$/.exec(line);
+    if (ulMatch) {
+      flushPara();
+      flushQuote();
+      if (listItems.length && listOrdered) flushList();
+      listOrdered = false;
+      listItems.push(ulMatch[1]);
+      continue;
+    }
+    const olMatch = /^\d+\.\s+(.+)$/.exec(line);
+    if (olMatch) {
+      flushPara();
+      flushQuote();
+      if (listItems.length && !listOrdered) flushList();
+      listOrdered = true;
+      listItems.push(olMatch[1]);
+      continue;
+    }
+    const qMatch = /^>\s?(.*)$/.exec(line);
+    if (qMatch) {
+      flushPara();
+      flushList();
+      quoteLines.push(qMatch[1]);
+      continue;
+    }
+    flushList();
+    flushQuote();
+    para.push(line);
+  }
+  flushPara();
+  flushList();
+  flushQuote();
+  return nodes;
+}
+
+const REPORT_TAG_KEY_LABELS: Record<string, string> = {
+  rise_driver: '拉升驱动',
+  top_signal: '见顶特征',
+  fall_driver: '下跌驱动',
+  crowd_pattern: '持仓结构',
+};
+
+function formatEvidenceItem(item: string | V3ReportEvidence): string {
+  if (typeof item === 'string') return item;
+  const head = item.label || item.ref || '';
+  const val = item.value || '';
+  if (head && val) return `${head}: ${val}`;
+  return val || head;
+}
+
+function formatAnomalyItem(item: string | V3ReportAnomaly): {
+  metric: string | null;
+  text: string;
+} {
+  if (typeof item === 'string') return { metric: null, text: item };
+  return {
+    metric: item.metric?.trim() || null,
+    text: (item.summary || item.text || '').trim(),
+  };
+}
+
+function renderPhaseCard(phase: V3ReportPhase, index: number) {
+  const heading = phase.label?.trim() || phase.title?.trim() || phase.id || `阶段 ${index + 1}`;
+  const timeRange =
+    phase.start_bj && phase.end_bj
+      ? `${phase.start_bj} → ${phase.end_bj}`
+      : phase.start_bj || phase.end_bj || null;
+  const driverText = (phase.driver ?? phase.narrative ?? '').trim();
+  const evidence = (phase.evidence ?? [])
+    .map(formatEvidenceItem)
+    .filter(text => text.length > 0);
+  return (
+    <div key={`${phase.id || 'phase'}-${index}`} className="cycle-report-phase">
+      <div className="cycle-report-phase-head">
+        <strong>{heading}</strong>
+        {timeRange && <span className="cycle-report-phase-time">{timeRange}</span>}
+      </div>
+      {driverText && <p className="cycle-report-phase-driver">{driverText}</p>}
+      {evidence.length > 0 && (
+        <ul className="cycle-report-evidence">
+          {evidence.map((ev, evIdx) => (
+            <li key={evIdx}>{ev}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+interface CollapsibleBlock {
+  key: string;
+  title: string;
+  content: ReactNode;
+}
+
+function buildStructuredSections(structured: V3StructuredReport): CollapsibleBlock[] {
+  const blocks: CollapsibleBlock[] = [];
+  const phaseList = structured.phases ?? [];
+  if (phaseList.length > 0) {
+    blocks.push({
+      key: 'phases',
+      title: `阶段拆解（${phaseList.length} 段）`,
+      content: (
+        <div className="cycle-report-phases">
+          {phaseList.map((phase, idx) => renderPhaseCard(phase, idx))}
+        </div>
+      ),
+    });
+  }
+  const anomalyList = (structured.anomalies ?? [])
+    .map(formatAnomalyItem)
+    .filter(item => item.text.length > 0);
+  if (anomalyList.length > 0) {
+    blocks.push({
+      key: 'anomalies',
+      title: `异常特征（${anomalyList.length}）`,
+      content: (
+        <ul className="cycle-report-list">
+          {anomalyList.map((item, idx) => (
+            <li key={idx}>
+              {item.metric && <code>{item.metric}</code>}
+              {item.metric ? ' ' : ''}
+              {item.text}
+            </li>
+          ))}
+        </ul>
+      ),
+    });
+  }
+  const hypotheses = (structured.hypotheses ?? [])
+    .map(item => item.trim())
+    .filter(Boolean);
+  if (hypotheses.length > 0) {
+    blocks.push({
+      key: 'hypotheses',
+      title: `待验证假设（${hypotheses.length}）`,
+      content: (
+        <ul className="cycle-report-list">
+          {hypotheses.map((item, idx) => (
+            <li key={idx}>{item}</li>
+          ))}
+        </ul>
+      ),
+    });
+  }
+  if (structured.post_end_state?.trim()) {
+    blocks.push({
+      key: 'post_end_state',
+      title: '结束后状态',
+      content: <p>{structured.post_end_state.trim()}</p>,
+    });
+  }
+  if (structured.data_gaps_note?.trim()) {
+    blocks.push({
+      key: 'data_gaps_note',
+      title: '数据缺口',
+      content: <p>{structured.data_gaps_note.trim()}</p>,
+    });
+  }
+  return blocks;
+}
+
+export function CycleReportPanel({ report }: { report: V3CycleReportResponse }) {
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [copied, setCopied] = useState(false);
+
+  const structured = hasStructuredReport(report.report) ? report.report : null;
+  const fallbackMd =
+    !structured && report.markdown?.trim()
+      ? parseReportMarkdown(report.markdown)
+      : null;
+
+  const sections: CollapsibleBlock[] = structured
+    ? buildStructuredSections(structured)
+    : (fallbackMd?.sections ?? []).map((sec, idx) => ({
+        key: `md-${idx}`,
+        title: sec.title,
+        content: renderMarkdownBlocks(sec.body),
+      }));
+
+  const leadNode: ReactNode = structured?.one_liner?.trim() ? (
+    <p>{structured.one_liner.trim()}</p>
+  ) : fallbackMd?.lead ? (
+    renderMarkdownBlocks(fallbackMd.lead)
+  ) : null;
+
+  const tagEntries = structured?.tags
+    ? Object.entries(structured.tags).filter(
+        (entry): entry is [string, string] => Boolean(entry[1] && entry[1].trim()),
+      )
+    : [];
+
+  if (!leadNode && sections.length === 0 && tagEntries.length === 0) return null;
+
+  const allCollapsed =
+    sections.length > 0 && sections.every(sec => Boolean(collapsed[sec.key]));
+
+  const toggleAll = () => {
+    const next: Record<string, boolean> = {};
+    sections.forEach(sec => {
+      next[sec.key] = !allCollapsed;
+    });
+    setCollapsed(next);
+  };
+
+  const handleCopyMarkdown = () => {
+    const text = report.markdown?.trim();
+    if (!text) return;
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text);
+    }
+    setCopied(true);
+  };
+
+  return (
+    <section className="sg-panel cycle-panel cycle-report-panel" aria-label="深度报告">
+      <div className="cycle-report-head">
+        <div className="cycle-report-title-group">
+          <h2>深度报告</h2>
+          {fallbackMd?.title && (
+            <span className="cycle-report-doc-title">{fallbackMd.title}</span>
+          )}
+        </div>
+        <div className="cycle-report-head-right">
+          <span className="cycle-report-meta">
+            时间均为北京时间 · 持仓按币数（oi_coin）计
+            {report.writer_model ? ` · ${report.writer_model}` : ''}
+            {report.updated_at ? ` · ${localMinute(report.updated_at)}` : ''}
+          </span>
+          {report.markdown?.trim() && (
+            <button
+              className="sg-button cycle-report-all-btn"
+              type="button"
+              onClick={handleCopyMarkdown}
+            >
+              {copied ? '已复制 Markdown' : '复制 Markdown'}
+            </button>
+          )}
+          {sections.length > 1 && (
+            <button
+              className="sg-button cycle-report-all-btn"
+              type="button"
+              onClick={toggleAll}
+            >
+              {allCollapsed ? '全部展开' : '全部收起'}
+            </button>
+          )}
+        </div>
+      </div>
+      {tagEntries.length > 0 && (
+        <div className="cycle-report-tags" aria-label="周期标签">
+          {tagEntries.map(([tagKey, tagVal]) => (
+            <span key={tagKey} className="cycle-report-tag">
+              <span className="cycle-report-tag-k">
+                {REPORT_TAG_KEY_LABELS[tagKey] ?? tagKey}
+              </span>
+              <strong>{structured?.tag_labels?.[tagVal] ?? tagVal}</strong>
+            </span>
+          ))}
+        </div>
+      )}
+      {leadNode && <div className="cycle-report-lead">{leadNode}</div>}
+      {sections.length > 0 && (
+        <div className="cycle-report-sections">
+          {sections.map(section => {
+            const isOpen = !collapsed[section.key];
+            const bodyId = `cycle-report-sec-${section.key}`;
+            return (
+              <article
+                key={section.key}
+                className={`cycle-report-section${isOpen ? ' is-open' : ''}`}
+              >
+                <button
+                  type="button"
+                  className="cycle-report-toggle"
+                  aria-expanded={isOpen}
+                  aria-controls={bodyId}
+                  onClick={() =>
+                    setCollapsed(prev => ({ ...prev, [section.key]: !prev[section.key] }))
+                  }
+                >
+                  <span className="cycle-report-chevron" aria-hidden="true">
+                    {isOpen ? '▾' : '▸'}
+                  </span>
+                  <span className="cycle-report-sec-title">{section.title}</span>
+                </button>
+                {isOpen && (
+                  <div id={bodyId} className="cycle-report-body">
+                    {section.content}
+                  </div>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
 
 export function CycleProfile({ cycle }: { cycle: V3CycleDetail }) {
   return (
@@ -107,6 +485,22 @@ export default function DirectionalCycleDetail() {
     queryKey: ['library', 'v3', 'cycle-bars', id, tf],
     queryFn: ({ signal }) => libraryGet<V3CycleBarsResponse>(`${path}/bars`, signal, { tf }),
     enabled: Boolean(query.data),
+  });
+  const reportQuery = useQuery<V3CycleReportResponse | null>({
+    queryKey: ['library', 'v3', 'cycle-report', id],
+    queryFn: async ({ signal }) => {
+      try {
+        const data = await libraryGet<V3CycleReportResponse>(`${path}/report`, signal);
+        if (!data || data.status !== 'passed') return null;
+        return hasStructuredReport(data.report) || data.markdown?.trim() ? data : null;
+      } catch (err) {
+        const status = (err as { response?: { status?: number } })?.response?.status;
+        if (status === 404) return null;
+        throw err;
+      }
+    },
+    enabled: query.data?.status === 'complete',
+    retry: false,
   });
   const feedback = useMutation({
     mutationFn: (payload: { note: string | null }) =>
@@ -256,6 +650,7 @@ export default function DirectionalCycleDetail() {
             onTfChange={setTf}
             barsLoading={barsQuery.isPending}
           />
+          {reportQuery.data && <CycleReportPanel key={id} report={reportQuery.data} />}
           <CycleProfile cycle={cycle} />
         </>
       )}
