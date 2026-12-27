@@ -41,6 +41,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from random import Random
 from statistics import median
 from typing import Any
 
@@ -121,6 +122,38 @@ HORIZON_72H_MINS = 4320  # 72h
 DEFAULT_SLEEP = 0.1
 DEFAULT_BOOTSTRAP = 2000
 DEFAULT_SEED = 53
+
+# Decision 54 v2 — FROZEN dynamic position state machine constants
+STATE_CHECK_STEP_MINS = 5
+STATE_EXIT_DELAY_PRIMARY_MINS = 2
+STATE_EXIT_DELAY_SENS_MINS = 6
+STATE_SAFETY_SL_PCT = 0.05
+STATE_SAFETY_TRAIL_PCT = 0.20
+STATE_SAFETY_HORIZON_MINS = HORIZON_72H_MINS
+STATE_FUNDING_EXIT_RATE = 0.0005  # +0.05% per settlement (decimal)
+STATE_S1_PRICE_FLOOR_PCT = -0.03
+STATE_S2_PX30_MIN = 0.03
+STATE_S2_OI30_MAX = -0.02
+STATE_S3_LS_UP_MIN = 0.10
+STATE_S3_PX30_MAX = -0.03
+STATE_S4_PX60_MAX = -0.03
+STATE_TRADE_VALID_STATUSES: frozenset[str] = frozenset({"VALID", "ZERO"})
+STATE_LIQ_VALID_STATUSES: frozenset[str] = frozenset(
+    {"OBSERVED", "NONE_OBSERVED", "VALID"}
+)
+STATE_RANDOM_DRAWS = 20
+STATE_MIN_EXITS_TOTAL = 15
+STATE_MIN_EXITS_PER_HALF = 5
+DEC54_EX1205_START = datetime(2026, 12, 5, 0, 0, tzinfo=UTC)
+DEC54_EX1205_END = datetime(2026, 12, 7, 0, 0, tzinfo=UTC)
+STATE_SLICE_NAMES: tuple[str, ...] = (
+    "all",
+    "half1",
+    "half2",
+    "ex_1205_06_path",
+    "dv7_1m",
+)
+STATE_CONTROL_KEYS: tuple[str, ...] = ("a", "b", "c", "d", "d2")
 
 # ---------------------------------------------------------------------------
 # Read-only SQL (every query bounded by symbol + explicit UTC time)
@@ -223,7 +256,19 @@ SELECT
     account_ls_status,
     funding_rate,
     funding_status,
-    trade_status
+    trade_status,
+    volume_usd,
+    CASE
+        WHEN buy_volume_usd IS NOT NULL AND sell_volume_usd IS NOT NULL
+             AND buy_volume_usd >= 0 AND buy_volume_usd < 'Infinity'
+             AND sell_volume_usd >= 0 AND sell_volume_usd < 'Infinity'
+            THEN buy_volume_usd - sell_volume_usd
+        WHEN delta_usd IS NOT NULL AND abs(delta_usd) < 'Infinity'
+            THEN delta_usd
+        ELSE NULL
+    END AS delta_usd,
+    short_liq_usd,
+    liq_status
 FROM public.market_features_1m
 WHERE symbol = $1
   AND time >= $2::timestamptz
@@ -262,6 +307,10 @@ M1_COLUMNS: tuple[str, ...] = (
     "funding_rate",
     "funding_status",
     "trade_status",
+    "volume_usd",
+    "delta_usd",
+    "short_liq_usd",
+    "liq_status",
 )
 
 # ---------------------------------------------------------------------------
@@ -306,6 +355,10 @@ class MinuteRow:
     funding_rate: float | None
     funding_status: str | None
     trade_status: str | None
+    volume_usd: float | None = None
+    delta_usd: float | None = None
+    short_liq_usd: float | None = None
+    liq_status: str | None = None
 
 
 @dataclass(slots=True)
@@ -357,6 +410,54 @@ class TradeRecord:
     net_ret: float
     liq_1m: bool
     dv7_usd: float | None
+
+
+@dataclass(slots=True)
+class StateTradeRecord:
+    """Decision 54 v2 dynamic state-machine trade + paired controls (a,b,c,d,d2)."""
+
+    pool: str  # "r1" | "normal"
+    symbol: str
+    t: datetime
+    entry_time: datetime
+    entry_price: float
+    exit_time: datetime
+    exit_price: float
+    exit_reason: str
+    hold_minutes: int
+    gross_ret: float
+    carry_8h: float
+    net_8h: float
+    net_price_only: float
+    s2_seen: bool
+    s2_first_min: int | None
+    s2_short_liq_flag: bool
+    trigger_min: int | None
+    marks_s1: int
+    marks_s2: int
+    marks_s3: int
+    marks_s4: int
+    marks_neutral: int
+    liq_1m: bool
+    dv7_usd: float | None
+    # +6m fill sensitivity
+    t6m_exit_reason: str | None = None
+    t6m_net_8h: float | None = None
+    t6m_net_price_only: float | None = None
+    # Paired controls (a: paired, b: bracket, c: safety, d: random, d2: price-only)
+    ctrl_a_net_8h: float | None = None
+    ctrl_a_net_price: float | None = None
+    ctrl_b_net_8h: float | None = None
+    ctrl_b_net_price: float | None = None
+    ctrl_c_exit_reason: str | None = None
+    ctrl_c_exit_price: float | None = None
+    ctrl_c_net_8h: float | None = None
+    ctrl_c_net_price: float | None = None
+    ctrl_d_net_8h: float | None = None
+    ctrl_d_net_price: float | None = None
+    ctrl_d2_exit_reason: str | None = None
+    ctrl_d2_net_8h: float | None = None
+    ctrl_d2_net_price: float | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1681,7 +1782,851 @@ def run_variant_on_data(
     return variant_summary, all_events, [*paired_trades, *bracket_trades]
 
 
-def run_study_on_data(
+# ---------------------------------------------------------------------------
+# Decision 54 v2 — FROZEN 5-minute dynamic position state machine
+# ---------------------------------------------------------------------------
+
+
+def _valid_oic(row: MinuteRow | None) -> float | None:
+    if (
+        row is None
+        or row.oi_status != "VALID"
+        or row.oi_usd is None
+        or row.price_close is None
+        or row.price_close <= 0.0
+    ):
+        return None
+    return row.oi_usd / row.price_close
+
+
+def _valid_acc(row: MinuteRow | None) -> float | None:
+    if (
+        row is None
+        or row.account_ls_status != "VALID"
+        or row.account_ls_ratio is None
+        or row.account_ls_ratio <= 0.0
+    ):
+        return None
+    return row.account_ls_ratio
+
+
+def _valid_funding(row: MinuteRow | None) -> float | None:
+    if (
+        row is None
+        or row.funding_status != "VALID"
+        or row.funding_rate is None
+        or not math.isfinite(row.funding_rate)
+    ):
+        return None
+    return row.funding_rate
+
+
+def _window_price_ret(
+    m1_by_ts: Mapping[datetime, MinuteRow],
+    mark_t: datetime,
+    window_mins: int,
+) -> float | None:
+    r_now = m1_by_ts.get(mark_t)
+    r_old = m1_by_ts.get(mark_t - window_mins * MINUTE)
+    if (
+        r_now is None
+        or r_old is None
+        or r_now.price_close is None
+        or r_old.price_close is None
+        or r_old.price_close <= 0.0
+    ):
+        return None
+    valid_px = sum(
+        1
+        for k in range(window_mins)
+        if (row := m1_by_ts.get(mark_t - k * MINUTE)) is not None
+        and row.price_close is not None
+    )
+    if valid_px < MIN_LOOKBACK_COVERAGE * window_mins:
+        return None
+    return r_now.price_close / r_old.price_close - 1.0
+
+
+def _window_delta_vol_ratio(
+    m1_by_ts: Mapping[datetime, MinuteRow],
+    mark_t: datetime,
+    window_mins: int,
+) -> float | None:
+    valid_mins = 0
+    d_sum = 0.0
+    v_sum = 0.0
+    for k in range(window_mins):
+        row = m1_by_ts.get(mark_t - k * MINUTE)
+        if (
+            row is not None
+            and row.trade_status in STATE_TRADE_VALID_STATUSES
+            and row.volume_usd is not None
+        ):
+            valid_mins += 1
+            if row.delta_usd is not None:
+                d_sum += row.delta_usd
+                v_sum += row.volume_usd
+    if valid_mins < MIN_LOOKBACK_COVERAGE * window_mins or v_sum <= 0.0:
+        return None
+    return d_sum / v_sum
+
+
+def _window_short_liq_flag(
+    m1_by_ts: Mapping[datetime, MinuteRow],
+    mark_t: datetime,
+    window_mins: int = 30,
+) -> bool:
+    for k in range(window_mins):
+        row = m1_by_ts.get(mark_t - k * MINUTE)
+        if (
+            row is not None
+            and row.liq_status in STATE_LIQ_VALID_STATUSES
+            and row.short_liq_usd is not None
+            and row.short_liq_usd > 0.0
+        ):
+            return True
+    return False
+
+
+def classify_position_state(
+    m1_by_ts: Mapping[datetime, MinuteRow],
+    mark_t: datetime,
+    *,
+    entry_price: float,
+    oi_entry: float | None,
+    ls_post_low: float | None,
+    s2_seen: bool,
+    price_only: bool = False,
+) -> tuple[str, bool]:
+    """Classify closed 1m state at 5m mark ``mark_t`` with strict priority.
+
+    Priority (after 1m safety stop): ``S3 > S4 > S2 > S1 > neutral``.
+    Returns ``(state, short_liq_30m_flag)``.
+    """
+    r_now = m1_by_ts.get(mark_t)
+    c_now = r_now.price_close if r_now is not None else None
+    px_30m = _window_price_ret(m1_by_ts, mark_t, 30)
+    px_60m = _window_price_ret(m1_by_ts, mark_t, 60)
+
+    if price_only:
+        if s2_seen and px_30m is not None and px_30m <= STATE_S3_PX30_MAX:
+            return "S3", False
+        if px_60m is not None and px_60m <= STATE_S4_PX60_MAX:
+            return "S4", False
+        if px_30m is not None and px_30m >= STATE_S2_PX30_MIN:
+            return "S2", False
+        return "neutral", False
+
+    oic_now = _valid_oic(r_now)
+    oic_30 = _valid_oic(m1_by_ts.get(mark_t - 30 * MINUTE))
+    oic_60 = _valid_oic(m1_by_ts.get(mark_t - 60 * MINUTE))
+    oi_30m = (
+        (oic_now / oic_30 - 1.0)
+        if (oic_now is not None and oic_30 is not None and oic_30 > 0.0)
+        else None
+    )
+    oi_60m = (
+        (oic_now / oic_60 - 1.0)
+        if (oic_now is not None and oic_60 is not None and oic_60 > 0.0)
+        else None
+    )
+
+    acc_now = _valid_acc(r_now)
+    acc_60 = _valid_acc(m1_by_ts.get(mark_t - 60 * MINUTE))
+    ls_60m = (
+        (acc_now / acc_60 - 1.0)
+        if (acc_now is not None and acc_60 is not None and acc_60 > 0.0)
+        else None
+    )
+    ls_up = (
+        (acc_now / ls_post_low - 1.0)
+        if (acc_now is not None and ls_post_low is not None and ls_post_low > 0.0)
+        else None
+    )
+
+    dv_30m = _window_delta_vol_ratio(m1_by_ts, mark_t, 30)
+    dv_60m = _window_delta_vol_ratio(m1_by_ts, mark_t, 60)
+    fr_now = _valid_funding(r_now)
+
+    # 1) S3 燃料耗尽 (only after S2 latched)
+    if s2_seen:
+        s3_oi_ls = (
+            oic_now is not None
+            and oi_entry is not None
+            and oic_now <= oi_entry
+            and ls_up is not None
+            and ls_up >= STATE_S3_LS_UP_MIN
+        )
+        s3_fr = fr_now is not None and fr_now > STATE_FUNDING_EXIT_RATE
+        s3_absorb = (
+            px_30m is not None
+            and px_30m <= STATE_S3_PX30_MAX
+            and dv_30m is not None
+            and dv_30m > 0.0
+        )
+        if s3_oi_ls or s3_fr or s3_absorb:
+            return "S3", False
+
+    # 2) S4 判断错了
+    if (
+        px_60m is not None
+        and px_60m <= STATE_S4_PX60_MAX
+        and oi_60m is not None
+        and oi_60m < 0.0
+        and ls_60m is not None
+        and ls_60m > 0.0
+    ):
+        return "S4", False
+
+    # 3) S2 逼空中 (hold, let it run; short_liq_30m > 0 as diagnostic flag only)
+    if (
+        px_30m is not None
+        and px_30m >= STATE_S2_PX30_MIN
+        and oi_30m is not None
+        and oi_30m <= STATE_S2_OI30_MAX
+        and dv_30m is not None
+        and dv_30m > 0.0
+    ):
+        return "S2", _window_short_liq_flag(m1_by_ts, mark_t, 30)
+
+    # 4) S1 燃料积累 (hold)
+    if (
+        c_now is not None
+        and c_now >= entry_price * (1.0 + STATE_S1_PRICE_FLOOR_PCT)
+        and oi_60m is not None
+        and oi_60m > 0.0
+        and ls_60m is not None
+        and ls_60m <= 0.0
+        and dv_60m is not None
+        and dv_60m <= 0.0
+    ):
+        return "S1", False
+
+    return "neutral", False
+
+
+def _last_valid_oic_at_or_before(
+    m1_by_ts: Mapping[datetime, MinuteRow],
+    anchor_t: datetime,
+    *,
+    max_back_mins: int = 60,
+) -> float | None:
+    for back in range(max_back_mins + 1):
+        val = _valid_oic(m1_by_ts.get(anchor_t - back * MINUTE))
+        if val is not None:
+            return val
+    return None
+
+
+def simulate_dynamic_state_trade(
+    ev: SignalEvent,
+    m1_by_ts: Mapping[datetime, MinuteRow],
+    *,
+    pool: str,
+    mode: str = "state",  # "state" | "safety_only" | "price_only" | "random_at"
+    exit_delay_mins: int = STATE_EXIT_DELAY_PRIMARY_MINS,
+    scheduled_exit_min: int | None = None,
+    interval_hours: int = 8,
+    horizon_mins: int = STATE_SAFETY_HORIZON_MINS,
+) -> StateTradeRecord | None:
+    """Simulate 1m safety stop + 5m dynamic position state machine (or control)."""
+    entry_t = ev.t + ENTRY_DELAY_MINS * MINUTE
+    entry = _entry_price_at(m1_by_ts, entry_t)
+    if entry is None:
+        return None
+    timeout_t = entry_t + horizon_mins * MINUTE
+    oi_entry = _last_valid_oic_at_or_before(m1_by_ts, ev.t)
+
+    # Initialize ls_post_low from VALID L/S in [t_entry, entry_t]
+    ls_post_low: float | None = None
+    for off in range(ENTRY_DELAY_MINS + 1):
+        acc_v = _valid_acc(m1_by_ts.get(ev.t + off * MINUTE))
+        if acc_v is not None and (ls_post_low is None or acc_v < ls_post_low):
+            ls_post_low = acc_v
+
+    sl5_px = entry * (1.0 - STATE_SAFETY_SL_PCT)
+    peak = entry
+    last_c: float | None = entry
+    miss = 0
+    s2_seen = False
+    s2_first_min: int | None = None
+    s2_short_liq_flag = False
+    trigger_min: int | None = None
+    pending_fill_t: datetime | None = None
+    pending_reason: str | None = None
+    marks = {"S1": 0, "S2": 0, "S3": 0, "S4": 0, "neutral": 0}
+
+    def _finish(
+        exit_t: datetime,
+        exit_px: float,
+        reason: str,
+        hold_m: int,
+    ) -> StateTradeRecord:
+        gross = exit_px / entry - 1.0
+        carry, _ = compute_settlement_carry(
+            m1_by_ts, entry_t, exit_t, side=1, interval_hours=interval_hours
+        )
+        return StateTradeRecord(
+            pool=pool,
+            symbol=ev.symbol,
+            t=ev.t,
+            entry_time=entry_t,
+            entry_price=entry,
+            exit_time=exit_t,
+            exit_price=exit_px,
+            exit_reason=reason,
+            hold_minutes=hold_m,
+            gross_ret=gross,
+            carry_8h=carry,
+            net_8h=gross + carry - FEE_ROUND_TRIP,
+            net_price_only=gross - FEE_ROUND_TRIP,
+            s2_seen=s2_seen,
+            s2_first_min=s2_first_min,
+            s2_short_liq_flag=s2_short_liq_flag,
+            trigger_min=trigger_min,
+            marks_s1=marks["S1"],
+            marks_s2=marks["S2"],
+            marks_s3=marks["S3"],
+            marks_s4=marks["S4"],
+            marks_neutral=marks["neutral"],
+            liq_1m=ev.liq_1m,
+            dv7_usd=ev.dv7_usd,
+        )
+
+    for k in range(horizon_mins):
+        bar_t = entry_t + k * MINUTE
+        r = m1_by_ts.get(bar_t)
+        c = r.price_close if r is not None else None
+        if c is not None:
+            last_c = c
+            miss = 0
+        else:
+            miss += 1
+            if miss > FFILL_PRICE_MINS:
+                last_c = None
+        h_eff = r.price_high if (r is not None and r.price_high is not None) else last_c
+        l_eff = r.price_low if (r is not None and r.price_low is not None) else last_c
+
+        # 1) Safety stop ALWAYS checked first on every 1m bar (incl. pre-fill bars!)
+        trail20_px = peak * (1.0 - STATE_SAFETY_TRAIL_PCT)
+        stop_px = max(sl5_px, trail20_px)
+        stop_reason = "safety_trail20" if trail20_px > sl5_px else "safety_sl5"
+
+        if pending_fill_t is not None and bar_t >= pending_fill_t:
+            op = _entry_price_at(m1_by_ts, bar_t)
+            fill_px = op if op is not None else last_c
+            if fill_px is not None:
+                if fill_px <= stop_px:
+                    return _finish(bar_t, fill_px, stop_reason, k)
+                assert pending_reason is not None
+                return _finish(bar_t, fill_px, pending_reason, k)
+
+        if l_eff is not None and l_eff <= stop_px:
+            return _finish(bar_t, stop_px, stop_reason, k)
+
+        if h_eff is not None and h_eff > peak:
+            peak = h_eff
+
+        acc_v = _valid_acc(r)
+        if acc_v is not None and (ls_post_low is None or acc_v < ls_post_low):
+            ls_post_low = acc_v
+
+        # 2) Scheduled random exit (control d)
+        if (
+            mode == "random_at"
+            and scheduled_exit_min is not None
+            and k == scheduled_exit_min
+            and pending_fill_t is None
+        ):
+            trigger_min = k
+            pending_fill_t = bar_t + exit_delay_mins * MINUTE
+            pending_reason = "random_exit"
+            continue
+
+        # 3) 5-minute closed state evaluation (strictly after entry)
+        if (
+            mode in ("state", "price_only")
+            and k > 0
+            and k % STATE_CHECK_STEP_MINS == 0
+            and pending_fill_t is None
+        ):
+            st, liq_flag = classify_position_state(
+                m1_by_ts,
+                bar_t,
+                entry_price=entry,
+                oi_entry=oi_entry,
+                ls_post_low=ls_post_low,
+                s2_seen=s2_seen,
+                price_only=(mode == "price_only"),
+            )
+            marks[st] += 1
+            if st == "S2":
+                if not s2_seen:
+                    s2_seen = True
+                    s2_first_min = k
+                if liq_flag:
+                    s2_short_liq_flag = True
+            elif st in ("S3", "S4"):
+                trigger_min = k
+                pending_fill_t = bar_t + exit_delay_mins * MINUTE
+                pending_reason = "s3_exit" if st == "S3" else "s4_exit"
+
+    end_c = _horizon_close(m1_by_ts, entry_t + (horizon_mins - 1) * MINUTE)
+    if end_c is None:
+        return None
+    return _finish(timeout_t, end_c, "safety_72h", horizon_mins)
+
+
+def _state_filter_slice(tr: StateTradeRecord, slice_name: str) -> bool:
+    if slice_name == "all":
+        return True
+    if slice_name == "half1":
+        return tr.t < SPLIT_MID
+    if slice_name == "half2":
+        return tr.t >= SPLIT_MID
+    if slice_name == "ex_1205_06_path":
+        end_72 = tr.entry_time + STATE_SAFETY_HORIZON_MINS * MINUTE
+        return not (tr.entry_time < DEC54_EX1205_END and end_72 > DEC54_EX1205_START)
+    if slice_name == "dv7_1m":
+        return tr.liq_1m
+    return False
+
+
+def _drop_best_2_mean(vals: Sequence[float]) -> float | None:
+    if len(vals) <= 2:
+        return None
+    desc = sorted(vals, reverse=True)
+    return round(sum(desc[2:]) / (len(desc) - 2), 6)
+
+
+def _summarize_state_pool(
+    trades: Sequence[StateTradeRecord],
+    *,
+    n_bootstrap: int,
+    seed: int,
+) -> dict[str, Any]:
+    """Summarize one pool (r1 or normal) across slices, controls, shares & savings."""
+
+    def _s3_s4_count(items: Sequence[StateTradeRecord]) -> int:
+        return sum(1 for tr in items if tr.exit_reason in ("s3_exit", "s4_exit"))
+
+    s3_s4_all = _s3_s4_count(trades)
+    s3_s4_h1 = _s3_s4_count([tr for tr in trades if _state_filter_slice(tr, "half1")])
+    s3_s4_h2 = _s3_s4_count([tr for tr in trades if _state_filter_slice(tr, "half2")])
+    powered = (
+        s3_s4_all >= STATE_MIN_EXITS_TOTAL
+        and s3_s4_h1 >= STATE_MIN_EXITS_PER_HALF
+        and s3_s4_h2 >= STATE_MIN_EXITS_PER_HALF
+    )
+
+    slices_out: dict[str, Any] = {}
+    for s_idx, s_name in enumerate(STATE_SLICE_NAMES):
+        sub = [tr for tr in trades if _state_filter_slice(tr, s_name)]
+        n = len(sub)
+        if n == 0:
+            slices_out[s_name] = {
+                "n": 0,
+                "coins": 0,
+                "days": 0,
+                "s3_exits": 0,
+                "s4_exits": 0,
+                "state_net_8h_mean": None,
+                "state_net_price_mean": None,
+                "state_drop_best2_net_8h": None,
+                "t6m_net_8h_mean": None,
+                "t6m_net_price_mean": None,
+                "state_time_shares": {},
+                "s2_reached_rate": None,
+                "s2_short_liq_flag_rate": None,
+                "exit_reasons": {},
+                "controls": {
+                    ck: {
+                        "ctrl_net_8h_mean": None,
+                        "ctrl_net_price_mean": None,
+                        "diff_net_8h_mean": None,
+                        "diff_net_8h_ci95": [None, None],
+                        "diff_drop_best2": None,
+                        "diff_net_price_mean": None,
+                        "diff_net_price_ci95": [None, None],
+                        "beats_ci95": False,
+                        "beats_drop2": False,
+                    }
+                    for ck in STATE_CONTROL_KEYS
+                },
+                "post_exit_savings_vs_c": {
+                    "all_s3_s4": {"n": 0, "mean_net_8h": None, "ci95": [None, None]},
+                    "s3_only": {"n": 0, "mean_net_8h": None, "ci95": [None, None]},
+                    "s4_only": {"n": 0, "mean_net_8h": None, "ci95": [None, None]},
+                },
+            }
+            continue
+
+        coins = {tr.symbol for tr in sub}
+        days = {tr.t.astimezone(UTC).strftime("%Y-%m-%d") for tr in sub}
+        net8_vals = [tr.net_8h for tr in sub]
+        netp_vals = [tr.net_price_only for tr in sub]
+        t6_8 = [tr.t6m_net_8h for tr in sub if tr.t6m_net_8h is not None]
+        t6_p = [
+            tr.t6m_net_price_only for tr in sub if tr.t6m_net_price_only is not None
+        ]
+
+        # State time shares across all 5m marks
+        tot_s1 = sum(tr.marks_s1 for tr in sub)
+        tot_s2 = sum(tr.marks_s2 for tr in sub)
+        tot_s3 = sum(tr.marks_s3 for tr in sub)
+        tot_s4 = sum(tr.marks_s4 for tr in sub)
+        tot_neu = sum(tr.marks_neutral for tr in sub)
+        tot_marks = tot_s1 + tot_s2 + tot_s3 + tot_s4 + tot_neu
+        shares = (
+            {
+                "S1": round(tot_s1 / tot_marks, 4),
+                "S2": round(tot_s2 / tot_marks, 4),
+                "S3": round(tot_s3 / tot_marks, 4),
+                "S4": round(tot_s4 / tot_marks, 4),
+                "neutral": round(tot_neu / tot_marks, 4),
+                "total_5m_marks": tot_marks,
+            }
+            if tot_marks > 0
+            else {"total_5m_marks": 0}
+        )
+        s2_trades = [tr for tr in sub if tr.s2_seen]
+        s2_liq_cnt = sum(1 for tr in s2_trades if tr.s2_short_liq_flag)
+        s2_liq_rate = round(s2_liq_cnt / len(s2_trades), 4) if s2_trades else None
+        reasons: dict[str, int] = defaultdict(int)
+        for tr in sub:
+            reasons[tr.exit_reason] += 1
+
+        # Paired differences vs each of controls a, b, c, d, d2
+        ctrl_out: dict[str, Any] = {}
+        attr_map = {
+            "a": ("ctrl_a_net_8h", "ctrl_a_net_price"),
+            "b": ("ctrl_b_net_8h", "ctrl_b_net_price"),
+            "c": ("ctrl_c_net_8h", "ctrl_c_net_price"),
+            "d": ("ctrl_d_net_8h", "ctrl_d_net_price"),
+            "d2": ("ctrl_d2_net_8h", "ctrl_d2_net_price"),
+        }
+        for c_idx, ck in enumerate(STATE_CONTROL_KEYS):
+            a8, ap = attr_map[ck]
+            diff8_by_day: dict[str, list[float]] = defaultdict(list)
+            diffp_by_day: dict[str, list[float]] = defaultdict(list)
+            c8_vals: list[float] = []
+            cp_vals: list[float] = []
+            d8_all: list[float] = []
+            dp_all: list[float] = []
+            for tr in sub:
+                c8 = getattr(tr, a8)
+                cp = getattr(tr, ap)
+                d_key = tr.t.astimezone(UTC).strftime("%Y-%m-%d")
+                if c8 is not None:
+                    c8_vals.append(c8)
+                    d8 = tr.net_8h - c8
+                    diff8_by_day[d_key].append(d8)
+                    d8_all.append(d8)
+                if cp is not None:
+                    cp_vals.append(cp)
+                    dp = tr.net_price_only - cp
+                    diffp_by_day[d_key].append(dp)
+                    dp_all.append(dp)
+            bseed = seed + s_idx * 100 + c_idx * 10
+            ci8 = _paired_diff_bootstrap(
+                diff8_by_day, n_bootstrap=n_bootstrap, seed=bseed
+            )
+            cip = _paired_diff_bootstrap(
+                diffp_by_day, n_bootstrap=n_bootstrap, seed=bseed + 1
+            )
+            drop2 = _drop_best_2_mean(d8_all)
+            ctrl_out[ck] = {
+                "ctrl_net_8h_mean": (
+                    round(sum(c8_vals) / len(c8_vals), 6) if c8_vals else None
+                ),
+                "ctrl_net_price_mean": (
+                    round(sum(cp_vals) / len(cp_vals), 6) if cp_vals else None
+                ),
+                "diff_net_8h_mean": ci8["mean"],
+                "diff_net_8h_ci95": ci8["ci95"],
+                "diff_drop_best2": drop2,
+                "diff_net_price_mean": cip["mean"],
+                "diff_net_price_ci95": cip["ci95"],
+                "beats_ci95": bool(ci8["ci95"][0] is not None and ci8["ci95"][0] > 0.0),
+                "beats_drop2": bool(drop2 is not None and drop2 > 0.0),
+            }
+
+        # Post-exit counterfactual savings vs (c) on trades where S3/S4 actually fired
+        def _savings_block(
+            items: Sequence[StateTradeRecord], b_seed: int
+        ) -> dict[str, Any]:
+            sv8_by_day: dict[str, list[float]] = defaultdict(list)
+            svp_all: list[float] = []
+            sv8_all: list[float] = []
+            post_drops: list[float] = []
+            for tr in items:
+                if tr.ctrl_c_net_8h is None:
+                    continue
+                d_key = tr.t.astimezone(UTC).strftime("%Y-%m-%d")
+                sv8 = tr.net_8h - tr.ctrl_c_net_8h
+                sv8_by_day[d_key].append(sv8)
+                sv8_all.append(sv8)
+                if tr.ctrl_c_net_price is not None:
+                    svp_all.append(tr.net_price_only - tr.ctrl_c_net_price)
+                if tr.ctrl_c_exit_price is not None and tr.exit_price > 0.0:
+                    post_drops.append(tr.ctrl_c_exit_price / tr.exit_price - 1.0)
+            if not sv8_all:
+                return {
+                    "n": 0,
+                    "mean_net_8h": None,
+                    "median_net_8h": None,
+                    "mean_net_price": None,
+                    "ci95": [None, None],
+                    "win_frac": None,
+                    "post_exit_to_c_ret_mean": None,
+                }
+            bs = _paired_diff_bootstrap(
+                sv8_by_day, n_bootstrap=n_bootstrap, seed=b_seed
+            )
+            return {
+                "n": len(sv8_all),
+                "mean_net_8h": bs["mean"],
+                "median_net_8h": round(median(sv8_all), 6),
+                "mean_net_price": (
+                    round(sum(svp_all) / len(svp_all), 6) if svp_all else None
+                ),
+                "ci95": bs["ci95"],
+                "win_frac": round(sum(1 for x in sv8_all if x > 0.0) / len(sv8_all), 4),
+                "post_exit_to_c_ret_mean": (
+                    round(sum(post_drops) / len(post_drops), 6) if post_drops else None
+                ),
+            }
+
+        s3_tr = [tr for tr in sub if tr.exit_reason == "s3_exit"]
+        s4_tr = [tr for tr in sub if tr.exit_reason == "s4_exit"]
+        slices_out[s_name] = {
+            "n": n,
+            "coins": len(coins),
+            "days": len(days),
+            "s3_exits": len(s3_tr),
+            "s4_exits": len(s4_tr),
+            "state_net_8h_mean": round(sum(net8_vals) / n, 6),
+            "state_net_price_mean": round(sum(netp_vals) / n, 6),
+            "state_drop_best2_net_8h": _drop_best_2_mean(net8_vals),
+            "t6m_net_8h_mean": round(sum(t6_8) / len(t6_8), 6) if t6_8 else None,
+            "t6m_net_price_mean": round(sum(t6_p) / len(t6_p), 6) if t6_p else None,
+            "state_time_shares": shares,
+            "s2_reached_rate": round(len(s2_trades) / n, 4),
+            "s2_short_liq_flag_rate": s2_liq_rate,
+            "exit_reasons": dict(sorted(reasons.items())),
+            "controls": ctrl_out,
+            "post_exit_savings_vs_c": {
+                "all_s3_s4": _savings_block([*s3_tr, *s4_tr], seed + s_idx * 100 + 80),
+                "s3_only": _savings_block(s3_tr, seed + s_idx * 100 + 85),
+                "s4_only": _savings_block(s4_tr, seed + s_idx * 100 + 90),
+            },
+        }
+
+    # Pre-registered v2 pass bar: paired 95% CI > 0 & drop-best-2 > 0 vs EVERY control
+    # (a, b, c, d, d2) in half1, half2, and ex_1205_06_path
+    checks: dict[str, bool] = {}
+    for req_slice in ("half1", "half2", "ex_1205_06_path"):
+        for ck in STATE_CONTROL_KEYS:
+            cblk = slices_out[req_slice]["controls"][ck]
+            checks[f"{req_slice}_vs_{ck}_ci95>0"] = bool(cblk["beats_ci95"])
+            checks[f"{req_slice}_vs_{ck}_drop2>0"] = bool(cblk["beats_drop2"])
+    failed = [k for k, ok in checks.items() if not ok]
+
+    return {
+        "n_total": len(trades),
+        "s3_s4_exits_total": s3_s4_all,
+        "s3_s4_exits_half1": s3_s4_h1,
+        "s3_s4_exits_half2": s3_s4_h2,
+        "powered": powered,
+        "passed": len(failed) == 0,
+        "checks": checks,
+        "failed": failed,
+        "slices": slices_out,
+    }
+
+
+def run_dynamic_state_study(
+    r1_events: Sequence[SignalEvent],
+    paired_trades: Sequence[TradeRecord],
+    bracket_trades: Sequence[TradeRecord],
+    m1_by_symbol: Mapping[str, Sequence[MinuteRow]],
+    *,
+    n_bootstrap: int = DEFAULT_BOOTSTRAP,
+    seed: int = DEFAULT_SEED,
+    random_draws: int = STATE_RANDOM_DRAWS,
+) -> tuple[dict[str, Any], list[StateTradeRecord]]:
+    """Run Decision 54 v2 dynamic state machine on doc-53 R1 and normal entries."""
+    m1_lookup: dict[str, dict[datetime, MinuteRow]] = {
+        sym: {r.time: r for r in rows} for sym, rows in m1_by_symbol.items()
+    }
+    paired_idx = {(tr.symbol, tr.t): tr for tr in paired_trades}
+    bracket_idx = {(tr.symbol, tr.t): tr for tr in bracket_trades}
+
+    pool_records: dict[str, list[StateTradeRecord]] = {"r1": [], "normal": []}
+    pool_events: dict[str, list[SignalEvent]] = {"r1": [], "normal": []}
+
+    for ev in r1_events:
+        if ev.signal != "R1" or ev.group not in ("short_keg", "normal"):
+            continue
+        pool = "r1" if ev.group == "short_keg" else "normal"
+        m1_by_ts = m1_lookup.get(ev.symbol)
+        if not m1_by_ts:
+            continue
+        tr_s = simulate_dynamic_state_trade(
+            ev,
+            m1_by_ts,
+            pool=pool,
+            mode="state",
+            exit_delay_mins=STATE_EXIT_DELAY_PRIMARY_MINS,
+        )
+        if tr_s is None:
+            continue
+
+        # +6m fill latency sensitivity
+        tr_6m = simulate_dynamic_state_trade(
+            ev,
+            m1_by_ts,
+            pool=pool,
+            mode="state",
+            exit_delay_mins=STATE_EXIT_DELAY_SENS_MINS,
+        )
+        if tr_6m is not None:
+            tr_s.t6m_exit_reason = tr_6m.exit_reason
+            tr_s.t6m_net_8h = tr_6m.net_8h
+            tr_s.t6m_net_price_only = tr_6m.net_price_only
+
+        # Control (a): Tokyo paired trail15 / R2 / 72h
+        tr_a = paired_idx.get((ev.symbol, ev.t))
+        if tr_a is not None:
+            tr_s.ctrl_a_net_8h = tr_a.net_ret
+            tr_s.ctrl_a_net_price = tr_a.gross_ret - FEE_ROUND_TRIP
+
+        # Control (b): doc-75 bracket +10 / -5 / 24h
+        tr_b = bracket_idx.get((ev.symbol, ev.t))
+        if tr_b is not None:
+            tr_s.ctrl_b_net_8h = tr_b.net_ret
+            tr_s.ctrl_b_net_price = tr_b.gross_ret - FEE_ROUND_TRIP
+
+        # Control (c): safety stop alone (SL -5% + trail -20% + 72h)
+        tr_c = simulate_dynamic_state_trade(ev, m1_by_ts, pool=pool, mode="safety_only")
+        if tr_c is not None:
+            tr_s.ctrl_c_exit_reason = tr_c.exit_reason
+            tr_s.ctrl_c_exit_price = tr_c.exit_price
+            tr_s.ctrl_c_net_8h = tr_c.net_8h
+            tr_s.ctrl_c_net_price = tr_c.net_price_only
+
+        # Control (d2): PRICE-ONLY state machine (price triggers only, no OI/LS/delta)
+        tr_d2 = simulate_dynamic_state_trade(
+            ev,
+            m1_by_ts,
+            pool=pool,
+            mode="price_only",
+            exit_delay_mins=STATE_EXIT_DELAY_PRIMARY_MINS,
+        )
+        if tr_d2 is not None:
+            tr_s.ctrl_d2_exit_reason = tr_d2.exit_reason
+            tr_s.ctrl_d2_net_8h = tr_d2.net_8h
+            tr_s.ctrl_d2_net_price = tr_d2.net_price_only
+
+        pool_records[pool].append(tr_s)
+        pool_events[pool].append(ev)
+
+    # Control (d): S2-stratified empirical exit-time random control (deterministic)
+    for p_idx, pool in enumerate(("r1", "normal")):
+        recs = pool_records[pool]
+        evs = pool_events[pool]
+        s2_yes = [r for r in recs if r.s2_seen]
+        s2_no = [r for r in recs if not r.s2_seen]
+        delays_s2 = [
+            r.trigger_min - r.s2_first_min
+            for r in s2_yes
+            if r.exit_reason in ("s3_exit", "s4_exit")
+            and r.trigger_min is not None
+            and r.s2_first_min is not None
+            and r.trigger_min >= r.s2_first_min
+        ]
+        mins_no_s2 = [
+            r.trigger_min
+            for r in s2_no
+            if r.exit_reason in ("s3_exit", "s4_exit") and r.trigger_min is not None
+        ]
+        p_exit_s2 = len(delays_s2) / len(s2_yes) if s2_yes else 0.0
+        p_exit_no = len(mins_no_s2) / len(s2_no) if s2_no else 0.0
+
+        rng = Random(seed + 54_000 + p_idx * 1000)
+        for tr_s, ev in zip(recs, evs, strict=True):
+            m1_by_ts = m1_lookup[ev.symbol]
+            draws_8h: list[float] = []
+            draws_px: list[float] = []
+            for _ in range(max(1, random_draws)):
+                if tr_s.s2_seen and tr_s.s2_first_min is not None:
+                    fire = bool(delays_s2) and (rng.random() < p_exit_s2)
+                    sched = (
+                        (tr_s.s2_first_min + rng.choice(delays_s2)) if fire else None
+                    )
+                else:
+                    fire = bool(mins_no_s2) and (rng.random() < p_exit_no)
+                    sched = rng.choice(mins_no_s2) if fire else None
+
+                if sched is None:
+                    if tr_s.ctrl_c_net_8h is not None:
+                        draws_8h.append(tr_s.ctrl_c_net_8h)
+                    if tr_s.ctrl_c_net_price is not None:
+                        draws_px.append(tr_s.ctrl_c_net_price)
+                else:
+                    tr_r = simulate_dynamic_state_trade(
+                        ev,
+                        m1_by_ts,
+                        pool=pool,
+                        mode="random_at",
+                        exit_delay_mins=STATE_EXIT_DELAY_PRIMARY_MINS,
+                        scheduled_exit_min=sched,
+                    )
+                    if tr_r is not None:
+                        draws_8h.append(tr_r.net_8h)
+                        draws_px.append(tr_r.net_price_only)
+            if draws_8h:
+                tr_s.ctrl_d_net_8h = round(sum(draws_8h) / len(draws_8h), 6)
+            if draws_px:
+                tr_s.ctrl_d_net_price = round(sum(draws_px) / len(draws_px), 6)
+
+    sum_r1 = _summarize_state_pool(
+        pool_records["r1"], n_bootstrap=n_bootstrap, seed=seed + 54_100
+    )
+    sum_norm = _summarize_state_pool(
+        pool_records["normal"], n_bootstrap=n_bootstrap, seed=seed + 54_500
+    )
+    r1_underpowered = not sum_r1["powered"]
+    primary_pool = "normal" if r1_underpowered else "r1"
+    primary_summary = sum_norm if r1_underpowered else sum_r1
+
+    state_summary = {
+        "study": "decision_54_v2_frozen_dynamic_position_state",
+        "primary_pool": primary_pool,
+        "r1_underpowered": r1_underpowered,
+        "passed_overall": bool(primary_summary["passed"]),
+        "primary_failed": list(primary_summary["failed"]),
+        "parameters": {
+            "state_check_step_mins": STATE_CHECK_STEP_MINS,
+            "exit_delay_primary_mins": STATE_EXIT_DELAY_PRIMARY_MINS,
+            "exit_delay_sens_mins": STATE_EXIT_DELAY_SENS_MINS,
+            "safety_sl_pct": STATE_SAFETY_SL_PCT,
+            "safety_trail_pct": STATE_SAFETY_TRAIL_PCT,
+            "safety_horizon_mins": STATE_SAFETY_HORIZON_MINS,
+            "funding_exit_rate": STATE_FUNDING_EXIT_RATE,
+            "random_draws_per_trade": random_draws,
+            "min_r1_exits_total": STATE_MIN_EXITS_TOTAL,
+            "min_r1_exits_per_half": STATE_MIN_EXITS_PER_HALF,
+        },
+        "pools": {
+            "r1": sum_r1,
+            "normal": sum_norm,
+        },
+    }
+    return state_summary, [*pool_records["r1"], *pool_records["normal"]]
+
+
+def run_study_full(
     bars15_by_symbol: Mapping[str, Sequence[Bar15]],
     m1_by_symbol: Mapping[str, Sequence[MinuteRow]],
     *,
@@ -1693,8 +2638,11 @@ def run_study_on_data(
     min_p30_bars: int = MIN_P30_BARS_20D,
     min_dv24_mins: int = MIN_DV24_MINS,
     min_dv7_windows: int = MIN_DV7_WINDOWS,
-) -> tuple[dict[str, Any], list[SignalEvent], list[TradeRecord]]:
-    """Run primary 8h funding replication AND 4h funding sensitivity."""
+    state_random_draws: int = STATE_RANDOM_DRAWS,
+) -> tuple[
+    dict[str, Any], list[SignalEvent], list[TradeRecord], list[StateTradeRecord]
+]:
+    """Run Decision 53 (8h primary + 4h sens.) AND Decision 54 v2 state machine."""
     primary, events_8h, trades_8h = run_variant_on_data(
         bars15_by_symbol,
         m1_by_symbol,
@@ -1721,6 +2669,17 @@ def run_study_on_data(
         min_dv24_mins=min_dv24_mins,
         min_dv7_windows=min_dv7_windows,
     )
+    paired_8h = [t for t in trades_8h if t.model == "paired"]
+    bracket_8h = [t for t in trades_8h if t.model == "bracket"]
+    state_summary, state_trades = run_dynamic_state_study(
+        events_8h,
+        paired_8h,
+        bracket_8h,
+        m1_by_symbol,
+        n_bootstrap=n_bootstrap,
+        seed=seed,
+        random_draws=state_random_draws,
+    )
     summary = {
         "study": "decision_53_okx_r1_r2_replication",
         "window_utc": {
@@ -1742,7 +2701,37 @@ def run_study_on_data(
         },
         "funding_8h": primary,
         "funding_4h": sens_4h,
+        "dynamic_state_54": state_summary,
     }
+    return summary, events_8h, trades_8h, state_trades
+
+
+def run_study_on_data(
+    bars15_by_symbol: Mapping[str, Sequence[Bar15]],
+    m1_by_symbol: Mapping[str, Sequence[MinuteRow]],
+    *,
+    event_start: datetime = EVENT_START,
+    event_end: datetime = EVENT_END,
+    n_bootstrap: int = DEFAULT_BOOTSTRAP,
+    seed: int = DEFAULT_SEED,
+    min_acc_samples: int = MIN_ACC_SAMPLES_7D,
+    min_p30_bars: int = MIN_P30_BARS_20D,
+    min_dv24_mins: int = MIN_DV24_MINS,
+    min_dv7_windows: int = MIN_DV7_WINDOWS,
+) -> tuple[dict[str, Any], list[SignalEvent], list[TradeRecord]]:
+    """Run Decision 53 + Decision 54 v2 (3-tuple return for backwards compatibility)."""
+    summary, events_8h, trades_8h, _ = run_study_full(
+        bars15_by_symbol,
+        m1_by_symbol,
+        event_start=event_start,
+        event_end=event_end,
+        n_bootstrap=n_bootstrap,
+        seed=seed,
+        min_acc_samples=min_acc_samples,
+        min_p30_bars=min_p30_bars,
+        min_dv24_mins=min_dv24_mins,
+        min_dv7_windows=min_dv7_windows,
+    )
     return summary, events_8h, trades_8h
 
 
@@ -1892,7 +2881,253 @@ def render_report_md(summary: Mapping[str, Any]) -> str:
             f"{_fmt_pct(t8['mean'])} {_fmt_ci(t8['ci95'])} (n={t8['n']})。"
         )
         lines.append("")
+
+    ds = summary.get("dynamic_state_54")
+    if ds:
+        lines.extend(_render_dynamic_state_section_md(ds))
     return "\n".join(lines)
+
+
+STATE_SLICE_LABELS_ZH: dict[str, str] = {
+    "all": "全样本",
+    "half1": "上半段 (<12-05)",
+    "half2": "下半段 (≥12-05)",
+    "ex_1205_06_path": "剔除72h路径触及12-05/06",
+    "dv7_1m": "dv7 ≥ $1M 子集",
+}
+
+STATE_CTRL_LABELS_ZH: dict[str, str] = {
+    "a": "(a) trail15/R2/72h",
+    "b": "(b) +10/-5/24h",
+    "c": "(c) 仅安全止损",
+    "d": "(d) S2分层随机离场",
+    "d2": "(d2) 纯价格状态机",
+}
+
+
+def _render_dynamic_state_section_md(ds: Mapping[str, Any]) -> list[str]:
+    lines: list[str] = []
+    prim = ds["primary_pool"]
+    under = ds["r1_underpowered"]
+    r1_p = ds["pools"]["r1"]
+    lines.append("## 3. 决策 54（v2 冻结版）：5 分钟动态持仓状态机 S1–S4")
+    lines.append("")
+    lines.append(
+        "- 优先级：`1m 安全止损(-5%/trail-20%/72h) > S3(燃料耗尽) > S4(判断错了) "
+        "> S2(逼空中,锁存) > S1(燃料积累) > 中性`；S3/S4 成交于 `open(t+2m)`"
+        "（敏感性 `open(t+6m)`），成交前每 1m 检查安全止损。"
+    )
+    if under:
+        lines.append(
+            f"- **样本功效说明**：R1 池 S3/S4 主动离场仅 {r1_p['s3_s4_exits_total']} 次"
+            f"（上半段 {r1_p['s3_s4_exits_half1']} / 下半段 "
+            f"{r1_p['s3_s4_exits_half2']}，低于 ≥15 且每半 ≥5 门槛），"
+            "**R1 样本不足（underpowered），自动切换以 normal (+3%/15m) 池作为主检验池**。"
+        )
+    else:
+        lines.append(
+            f"- **主检验池**：R1（S3/S4 主动离场 {r1_p['s3_s4_exits_total']} 次，"
+            f"上半段 {r1_p['s3_s4_exits_half1']} / 下半段 {r1_p['s3_s4_exits_half2']}）。"
+        )
+    v_str = "**通过**" if ds["passed_overall"] else "未通过"
+    fail_str = (
+        f"（失败项：{', '.join(ds['primary_failed'][:8])}"
+        + (" 等" if len(ds["primary_failed"]) > 8 else "")
+        + "）"
+        if ds["primary_failed"]
+        else ""
+    )
+    lines.append(f"- **总结判定（主池={prim}）**：{v_str}{fail_str}")
+    lines.append("")
+
+    for pool_key, pool_zh in (
+        ("r1", "R1 空头拥挤池"),
+        ("normal", "normal (+3%/15m) 对照池"),
+    ):
+        pb = ds["pools"][pool_key]
+        tag = "（主检验池）" if pool_key == prim else "（辅助观察）"
+        lines.append(
+            f"### 3.{1 if pool_key == 'r1' else 2} {pool_zh}{tag}："
+            f"n={pb['n_total']}，S3/S4={pb['s3_s4_exits_total']}"
+            f"（上 {pb['s3_s4_exits_half1']} / 下 {pb['s3_s4_exits_half2']}）"
+        )
+        lines.append("")
+        lines.append(
+            "| 切片 | n (币/日) | S3/S4 | 8h含息净均值 | 纯价格净均值 "
+            "| +6m含息净均值 | 去头2均值 | S1/S2/S3/S4/中性占比 | S2触达(空爆标) |"
+        )
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---|---:|")
+        for sn in STATE_SLICE_NAMES:
+            sb = pb["slices"][sn]
+            sh = sb["state_time_shares"]
+            sh_s = (
+                f"{_fmt_rate(sh.get('S1'))}/{_fmt_rate(sh.get('S2'))}/"
+                f"{_fmt_rate(sh.get('S3'))}/{_fmt_rate(sh.get('S4'))}/"
+                f"{_fmt_rate(sh.get('neutral'))}"
+                if sh.get("total_5m_marks", 0) > 0
+                else "—"
+            )
+            s2_s = (
+                f"{_fmt_rate(sb['s2_reached_rate'])}"
+                f"({_fmt_rate(sb['s2_short_liq_flag_rate'])})"
+            )
+            lines.append(
+                f"| {STATE_SLICE_LABELS_ZH[sn]} "
+                f"| {sb['n']} ({sb['coins']}/{sb['days']}) "
+                f"| {sb['s3_exits']}/{sb['s4_exits']} "
+                f"| {_fmt_pct(sb['state_net_8h_mean'])} "
+                f"| {_fmt_pct(sb['state_net_price_mean'])} "
+                f"| {_fmt_pct(sb['t6m_net_8h_mean'])} "
+                f"| {_fmt_pct(sb['state_drop_best2_net_8h'])} "
+                f"| {sh_s} | {s2_s} |"
+            )
+
+        lines.append("")
+        lines.append("配对差值 Δr = r_state − r_control（8h 含息 / 纯价格，95% 日聚类 CI）：")
+        lines.append("")
+        lines.append(
+            "| 切片 | 对照 | 对照8h均值 | Δr(8h) | 95% CI (8h) "
+            "| Δr去头2 | Δr(纯价格) | 95% CI (纯价格) | 判定 |"
+        )
+        lines.append("|---|---|---:|---:|---|---:|---:|---|---|")
+        for sn in STATE_SLICE_NAMES:
+            sb = pb["slices"][sn]
+            for ck in STATE_CONTROL_KEYS:
+                cb = sb["controls"][ck]
+                ok = cb["beats_ci95"] and cb["beats_drop2"]
+                lines.append(
+                    f"| {STATE_SLICE_LABELS_ZH[sn]} | {STATE_CTRL_LABELS_ZH[ck]} "
+                    f"| {_fmt_pct(cb['ctrl_net_8h_mean'])} "
+                    f"| {_fmt_pct(cb['diff_net_8h_mean'])} "
+                    f"| {_fmt_ci(cb['diff_net_8h_ci95'])} "
+                    f"| {_fmt_pct(cb['diff_drop_best2'])} "
+                    f"| {_fmt_pct(cb['diff_net_price_mean'])} "
+                    f"| {_fmt_ci(cb['diff_net_price_ci95'])} "
+                    f"| {'通过' if ok else '未通过'} |"
+                )
+
+        # Post-exit counterfactual savings vs (c)
+        sv = pb["slices"]["all"]["post_exit_savings_vs_c"]
+        sv_all = sv["all_s3_s4"]
+        sv_s3 = sv["s3_only"]
+        sv_s4 = sv["s4_only"]
+        lines.append("")
+        lines.append(
+            f"- **离场后反事实节省（vs 安全止损 c，全样本）**："
+            f"全部 S3/S4 n={sv_all['n']}，均值 {_fmt_pct(sv_all['mean_net_8h'])} "
+            f"{_fmt_ci(sv_all['ci95'])}（纯价格 {_fmt_pct(sv_all.get('mean_net_price'))}，"
+            f"省钱占比 {_fmt_rate(sv_all.get('win_frac'))}，"
+            f"离场后至 c 退出价变化 {_fmt_pct(sv_all.get('post_exit_to_c_ret_mean'))}）；"
+            f"S3 n={sv_s3['n']} ({_fmt_pct(sv_s3['mean_net_8h'])})；"
+            f"S4 n={sv_s4['n']} ({_fmt_pct(sv_s4['mean_net_8h'])})。"
+        )
+        lines.append("")
+    return lines
+
+
+def write_state_trades_csv(path: Path, trades: Sequence[StateTradeRecord]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fields = [
+        "pool",
+        "symbol",
+        "t",
+        "entry_time",
+        "entry_price",
+        "exit_time",
+        "exit_price",
+        "exit_reason",
+        "hold_minutes",
+        "gross_ret",
+        "carry_8h",
+        "net_8h",
+        "net_price_only",
+        "s2_seen",
+        "s2_first_min",
+        "s2_short_liq_flag",
+        "trigger_min",
+        "marks_s1",
+        "marks_s2",
+        "marks_s3",
+        "marks_s4",
+        "marks_neutral",
+        "t6m_exit_reason",
+        "t6m_net_8h",
+        "t6m_net_price_only",
+        "ctrl_a_net_8h",
+        "ctrl_b_net_8h",
+        "ctrl_c_exit_reason",
+        "ctrl_c_net_8h",
+        "ctrl_d_net_8h",
+        "ctrl_d2_exit_reason",
+        "ctrl_d2_net_8h",
+        "savings_vs_c_net_8h",
+        "liq_1m",
+        "dv7_usd",
+    ]
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=fields)
+        w.writeheader()
+        for tr in trades:
+            sv_c = (
+                tr.net_8h - tr.ctrl_c_net_8h if tr.ctrl_c_net_8h is not None else None
+            )
+            w.writerow(
+                {
+                    "pool": tr.pool,
+                    "symbol": tr.symbol,
+                    "t": tr.t.isoformat(),
+                    "entry_time": tr.entry_time.isoformat(),
+                    "entry_price": f"{tr.entry_price:.8g}",
+                    "exit_time": tr.exit_time.isoformat(),
+                    "exit_price": f"{tr.exit_price:.8g}",
+                    "exit_reason": tr.exit_reason,
+                    "hold_minutes": tr.hold_minutes,
+                    "gross_ret": f"{tr.gross_ret:.6f}",
+                    "carry_8h": f"{tr.carry_8h:.6f}",
+                    "net_8h": f"{tr.net_8h:.6f}",
+                    "net_price_only": f"{tr.net_price_only:.6f}",
+                    "s2_seen": int(tr.s2_seen),
+                    "s2_first_min": (
+                        "" if tr.s2_first_min is None else tr.s2_first_min
+                    ),
+                    "s2_short_liq_flag": int(tr.s2_short_liq_flag),
+                    "trigger_min": "" if tr.trigger_min is None else tr.trigger_min,
+                    "marks_s1": tr.marks_s1,
+                    "marks_s2": tr.marks_s2,
+                    "marks_s3": tr.marks_s3,
+                    "marks_s4": tr.marks_s4,
+                    "marks_neutral": tr.marks_neutral,
+                    "t6m_exit_reason": tr.t6m_exit_reason or "",
+                    "t6m_net_8h": (
+                        "" if tr.t6m_net_8h is None else f"{tr.t6m_net_8h:.6f}"
+                    ),
+                    "t6m_net_price_only": (
+                        ""
+                        if tr.t6m_net_price_only is None
+                        else f"{tr.t6m_net_price_only:.6f}"
+                    ),
+                    "ctrl_a_net_8h": (
+                        "" if tr.ctrl_a_net_8h is None else f"{tr.ctrl_a_net_8h:.6f}"
+                    ),
+                    "ctrl_b_net_8h": (
+                        "" if tr.ctrl_b_net_8h is None else f"{tr.ctrl_b_net_8h:.6f}"
+                    ),
+                    "ctrl_c_exit_reason": tr.ctrl_c_exit_reason or "",
+                    "ctrl_c_net_8h": (
+                        "" if tr.ctrl_c_net_8h is None else f"{tr.ctrl_c_net_8h:.6f}"
+                    ),
+                    "ctrl_d_net_8h": (
+                        "" if tr.ctrl_d_net_8h is None else f"{tr.ctrl_d_net_8h:.6f}"
+                    ),
+                    "ctrl_d2_exit_reason": tr.ctrl_d2_exit_reason or "",
+                    "ctrl_d2_net_8h": (
+                        "" if tr.ctrl_d2_net_8h is None else f"{tr.ctrl_d2_net_8h:.6f}"
+                    ),
+                    "savings_vs_c_net_8h": "" if sv_c is None else f"{sv_c:.6f}",
+                    "liq_1m": int(tr.liq_1m),
+                    "dv7_usd": "" if tr.dv7_usd is None else f"{tr.dv7_usd:.2f}",
+                }
+            )
 
 
 def write_events_csv(path: Path, events: Sequence[SignalEvent]) -> None:
@@ -2070,6 +3305,10 @@ def m1_from_mapping(raw: Mapping[str, Any]) -> MinuteRow:
             str(raw["funding_status"]) if raw.get("funding_status") else None
         ),
         trade_status=str(raw["trade_status"]) if raw.get("trade_status") else None,
+        volume_usd=_finite_nonneg(raw.get("volume_usd")),
+        delta_usd=_finite(raw.get("delta_usd")),
+        short_liq_usd=_finite_nonneg(raw.get("short_liq_usd")),
+        liq_status=str(raw["liq_status"]) if raw.get("liq_status") else None,
     )
 
 
@@ -2087,6 +3326,10 @@ def m1_to_dict(r: MinuteRow) -> dict[str, Any]:
         "funding_rate": r.funding_rate,
         "funding_status": r.funding_status or "",
         "trade_status": r.trade_status or "",
+        "volume_usd": r.volume_usd,
+        "delta_usd": r.delta_usd,
+        "short_liq_usd": r.short_liq_usd,
+        "liq_status": r.liq_status or "",
     }
 
 
@@ -2166,8 +3409,8 @@ def find_needed_m1_days(
 
         if r1_possible or r2_possible:
             d0 = b.tb.date()
-            # Include prior day if candidate is within 30m of UTC midnight (for t-15m)
-            if b.tb.hour == 0 and b.tb.minute < 30:
+            # Include prior day if candidate is within 60m of UTC midnight (S1/S4 60m)
+            if b.tb.hour == 0:
                 cand_days.add(d0 - timedelta(days=1))
             # Include candidate day + 3 following days for 72h outcome maturity
             for off in range(4):
@@ -2378,7 +3621,7 @@ async def run_cli(args: argparse.Namespace) -> dict[str, Any]:
         chunk_sleep=float(args.sleep),
         symbols_filter=sym_filter,
     )
-    summary, events, trades = run_study_on_data(
+    summary, events, trades, state_trades = run_study_full(
         bars15_map,
         m1_map,
         n_bootstrap=int(args.bootstrap),
@@ -2390,6 +3633,7 @@ async def run_cli(args: argparse.Namespace) -> dict[str, Any]:
     (out_dir / "report.md").write_text(render_report_md(summary), encoding="utf-8")
     write_events_csv(out_dir / "events.csv", events)
     write_trades_csv(out_dir / "trades.csv", trades)
+    write_state_trades_csv(out_dir / "trades_state.csv", state_trades)
     return summary
 
 

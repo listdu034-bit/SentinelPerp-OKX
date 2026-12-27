@@ -1,4 +1,4 @@
-"""Unit tests for Decision 53 OKX R1 / R2 replication (synthetic data)."""
+"""Unit tests for Decisions 53 & 54 OKX R1/R2 & dynamic position state machine."""
 
 from __future__ import annotations
 
@@ -67,6 +67,10 @@ def _m1(
     fr: float = 0.0001,
     fr_status: str = "VALID",
     trade_status: str = "VALID",
+    vol: float | None = 10_000.0,
+    delta: float | None = 0.0,
+    sliq: float | None = 0.0,
+    liq_status: str = "OBSERVED",
 ) -> r12.MinuteRow:
     op = c if o is None else o
     return r12.MinuteRow(
@@ -82,6 +86,10 @@ def _m1(
         funding_rate=fr,
         funding_status=fr_status,
         trade_status=trade_status,
+        volume_usd=vol,
+        delta_usd=delta,
+        short_liq_usd=sliq,
+        liq_status=liq_status,
     )
 
 
@@ -477,10 +485,14 @@ def test_downtime_censoring_pass_rules_controls_bootstrap_and_offline_cache(
     assert (tmp_path / "report.md").exists()
     assert (tmp_path / "events.csv").exists()
     assert (tmp_path / "trades.csv").exists()
+    assert (tmp_path / "trades_state.csv").exists()
     assert summary["funding_8h"]["slices"]["all"]["r1_paired"]["r1"]["n"] == 1
     assert summary["funding_8h"]["slices"]["all"]["r1_bracket"]["r1"]["n"] == 1
+    assert summary["dynamic_state_54"]["r1_underpowered"] is True
+    assert summary["dynamic_state_54"]["primary_pool"] == "normal"
     md = (tmp_path / "report.md").read_text(encoding="utf-8")
     assert "决策 53" in md
+    assert "决策 54" in md
     assert "4h 结算周期" in md
     assert "未通过" in md
     with (tmp_path / "events.csv").open(encoding="utf-8") as fh:
@@ -489,3 +501,540 @@ def test_downtime_censoring_pass_rules_controls_bootstrap_and_offline_cache(
     with (tmp_path / "trades.csv").open(encoding="utf-8") as fh:
         tr_rows = list(csv.DictReader(fh))
     assert {r["model"] for r in tr_rows} == {"paired", "bracket"}
+    with (tmp_path / "trades_state.csv").open(encoding="utf-8") as fh:
+        st_rows = list(csv.DictReader(fh))
+    assert len(st_rows) == 1
+    assert st_rows[0]["pool"] == "r1"
+    assert st_rows[0]["ctrl_c_exit_reason"] != ""
+
+
+def _make_r1_event(
+    t: datetime, *, symbol: str = "AAA-USDT-SWAP", group: str = "short_keg"
+) -> r12.SignalEvent:
+    return r12.SignalEvent(
+        signal="R1",
+        group=group,
+        symbol=symbol,
+        t=t,
+        price_c=1.0,
+        dv7_usd=2_000_000.0,
+        liq_1m=True,
+        frh=-1.0 if group == "short_keg" else 0.0,
+        acc=0.8,
+        acc_q=0.1,
+        oi24=0.1,
+        r15=0.04,
+        p30=None,
+        r7d=None,
+    )
+
+
+def test_dec54_state_priority_s2_latch_and_coverage_gate():
+    """Verify strict priority S3 > S4 > S2 > S1 > neutral, S2 latch & VALID gating."""
+    mark = datetime(2026, 12, 10, 14, 0, tzinfo=UTC)
+
+    def _base_window(
+        *,
+        c_old60: float = 1.0,
+        c_old30: float = 1.0,
+        c_now: float = 1.0,
+        oic_old60: float = 1_000_000.0,
+        oic_old30: float = 1_000_000.0,
+        oic_now: float = 1_000_000.0,
+        acc_old60: float = 1.0,
+        acc_now: float = 1.0,
+        fr_now: float = 0.0001,
+        delta: float = 0.0,
+        sliq: float = 0.0,
+    ) -> dict[datetime, r12.MinuteRow]:
+        out: dict[datetime, r12.MinuteRow] = {}
+        for back in range(61):
+            ts = mark - back * MINUTE
+            c = c_now if back == 0 else (c_old30 if back == 30 else c_old60)
+            oic = oic_now if back == 0 else (oic_old30 if back == 30 else oic_old60)
+            acc = acc_now if back == 0 else acc_old60
+            out[ts] = _m1(
+                ts,
+                c=c,
+                oic=oic,
+                acc=acc,
+                fr=fr_now if back == 0 else 0.0001,
+                delta=delta,
+                sliq=sliq if back == 5 else 0.0,
+            )
+        return out
+
+    # 1) S3 beats S4 when BOTH hold and s2_seen=True; without s2_seen -> falls to S4
+    m_both = _base_window(
+        c_old60=1.0,
+        c_old30=1.0,
+        c_now=0.96,  # px_60m = -4% <= -3%
+        oic_old60=1_000_000.0,
+        oic_now=950_000.0,  # oi_60m < 0
+        acc_old60=1.0,
+        acc_now=1.15,  # ls_60m > 0
+        fr_now=0.0010,  # > +0.05% (S3)
+    )
+    st_latched, _ = r12.classify_position_state(
+        m_both,
+        mark,
+        entry_price=1.0,
+        oi_entry=1_000_000.0,
+        ls_post_low=1.0,
+        s2_seen=True,
+    )
+    assert st_latched == "S3"
+    st_unlatched, _ = r12.classify_position_state(
+        m_both,
+        mark,
+        entry_price=1.0,
+        oi_entry=1_000_000.0,
+        ls_post_low=1.0,
+        s2_seen=False,
+    )
+    assert st_unlatched == "S4"
+
+    # 2) S3 OI+LS and S3 absorb clauses only trigger after s2_seen=True
+    m_s3_oils = _base_window(oic_now=990_000.0, acc_now=1.12)
+    assert (
+        r12.classify_position_state(
+            m_s3_oils,
+            mark,
+            entry_price=1.0,
+            oi_entry=1_000_000.0,
+            ls_post_low=1.0,
+            s2_seen=True,
+        )[0]
+        == "S3"
+    )
+    assert (
+        r12.classify_position_state(
+            m_s3_oils,
+            mark,
+            entry_price=1.0,
+            oi_entry=1_000_000.0,
+            ls_post_low=1.0,
+            s2_seen=False,
+        )[0]
+        == "neutral"
+    )
+
+    m_s3_abs = _base_window(c_old30=1.0, c_now=0.96, delta=500.0)
+    assert (
+        r12.classify_position_state(
+            m_s3_abs,
+            mark,
+            entry_price=1.0,
+            oi_entry=1_000_000.0,
+            ls_post_low=1.0,
+            s2_seen=True,
+        )[0]
+        == "S3"
+    )
+
+    # 3) S4 beats S2 when both hold (px_60m=-5.7%, px_30m=+4.2%)
+    m_s4_s2 = _base_window(
+        c_old60=1.06,
+        c_old30=0.96,
+        c_now=1.00,
+        oic_old60=1_050_000.0,
+        oic_old30=1_050_000.0,
+        oic_now=1_000_000.0,  # oi_30m = -4.8% <= -2%, oi_60m < 0
+        acc_old60=1.0,
+        acc_now=1.05,  # ls_60m > 0
+        delta=500.0,
+    )
+    assert (
+        r12.classify_position_state(
+            m_s4_s2,
+            mark,
+            entry_price=1.0,
+            oi_entry=1_000_000.0,
+            ls_post_low=1.0,
+            s2_seen=False,
+        )[0]
+        == "S4"
+    )
+
+    # 4) S2 fires WITH or WITHOUT short_liq_30m > 0 (diagnostic flag only)
+    m_s2_no_liq = _base_window(
+        c_old30=1.0, c_now=1.04, oic_old30=1_000_000.0, oic_now=970_000.0, delta=500.0
+    )
+    assert r12.classify_position_state(
+        m_s2_no_liq,
+        mark,
+        entry_price=1.0,
+        oi_entry=1_000_000.0,
+        ls_post_low=1.0,
+        s2_seen=False,
+    ) == ("S2", False)
+
+    m_s2_liq = _base_window(
+        c_old30=1.0,
+        c_now=1.04,
+        oic_old30=1_000_000.0,
+        oic_now=970_000.0,
+        delta=500.0,
+        sliq=1_200.0,
+    )
+    assert r12.classify_position_state(
+        m_s2_liq,
+        mark,
+        entry_price=1.0,
+        oi_entry=1_000_000.0,
+        ls_post_low=1.0,
+        s2_seen=False,
+    ) == ("S2", True)
+
+    # 5) S1 fuel build: c >= entry - 3%, oi_60m > 0, ls_60m <= 0, dv_60m <= 0
+    m_s1 = _base_window(
+        c_now=0.98,
+        oic_old60=1_000_000.0,
+        oic_now=1_020_000.0,
+        acc_old60=1.0,
+        acc_now=0.98,
+        delta=-200.0,
+    )
+    assert r12.classify_position_state(
+        m_s1,
+        mark,
+        entry_price=1.0,
+        oi_entry=1_000_000.0,
+        ls_post_low=1.0,
+        s2_seen=False,
+    ) == ("S1", False)
+
+    # 6) Coverage / VALID gate: >20% missing trade_status in 30m -> S2 becomes neutral
+    m_bad_cov = dict(m_s2_no_liq)
+    for back in range(10):  # 10/30 invalid -> 66.7% < 80%
+        ts = mark - back * MINUTE
+        m_bad_cov[ts] = _m1(ts, c=1.04, oic=970_000.0, delta=500.0, trade_status="GAP")
+    assert r12.classify_position_state(
+        m_bad_cov,
+        mark,
+        entry_price=1.0,
+        oi_entry=1_000_000.0,
+        ls_post_low=1.0,
+        s2_seen=False,
+    ) == ("neutral", False)
+
+
+def test_dec54_t2m_fill_safety_stop_before_fill_and_s2_latch():
+    """Verify t+2m fill, +6m sens, S2 latch, and 1m safety stop intercepting fill."""
+    t0 = datetime(2026, 12, 10, 10, 0, tzinfo=UTC)
+    entry_t = t0 + 2 * MINUTE
+    ev = _make_r1_event(t0)
+
+    def _build_series(
+        *,
+        with_s2: bool = True,
+        k71_low: float | None = None,
+        k72_open: float = 1.12,
+        k76_open: float = 1.09,
+    ) -> dict[datetime, r12.MinuteRow]:
+        out: dict[datetime, r12.MinuteRow] = {}
+        for m in range(-70, 200):
+            ts = entry_t + m * MINUTE
+            # Pre-entry baseline (60m before entry_t)
+            c = 1.00
+            oic = 1_000_000.0
+            acc = 1.00
+            fr = 0.0001
+            delta = 0.0
+            sliq = 0.0
+            # k=5..20: S1 fuel accumulation (oi up vs 60m, ls down, delta <= 0)
+            if 5 <= m <= 20:
+                c = 1.00
+                oic = 1_030_000.0
+                acc = 0.96
+                delta = -100.0
+            # k=35: S2 squeeze mark (px_30m = +6%, oi_30m = -5.8% <= -2%, dv_30m > 0)
+            if with_s2 and 21 <= m <= 40:
+                c = 1.06 if m >= 35 else 1.02
+                oic = 970_000.0 if m >= 35 else 1_030_000.0
+                acc = 0.95
+                delta = 500.0
+                sliq = 1_500.0 if m == 35 else 0.0
+            # k=41..199: hold high at 1.10; at k=70 funding spikes > +0.05% -> S3
+            if m >= 41:
+                c = 1.10
+                oic = 1_010_000.0
+                acc = 0.98
+                fr = 0.0010 if m == 70 else 0.0001
+            op = c
+            lo = c
+            if m == 71 and k71_low is not None:
+                lo = k71_low
+            if m == 72:
+                op = k72_open
+            if m == 76:
+                op = k76_open
+            out[ts] = _m1(
+                ts,
+                c=c,
+                o=op,
+                h=max(op, c),
+                l=min(op, lo),
+                oic=oic,
+                acc=acc,
+                fr=fr,
+                delta=delta,
+                sliq=sliq,
+            )
+        return out
+
+    # 1) Clean fill at open(t_mark + 2m) = open(entry_t + 72m) = 1.12; +6m = 1.09
+    m_clean = _build_series(with_s2=True)
+    tr2 = r12.simulate_dynamic_state_trade(
+        ev, m_clean, pool="r1", mode="state", exit_delay_mins=2, horizon_mins=180
+    )
+    assert tr2 is not None
+    assert tr2.exit_reason == "s3_exit"
+    assert tr2.trigger_min == 70
+    assert tr2.exit_time == entry_t + 72 * MINUTE
+    assert abs(tr2.exit_price - 1.12) < 1e-9
+    assert tr2.s2_seen is True and tr2.s2_first_min == 35
+    assert tr2.s2_short_liq_flag is True
+    assert tr2.marks_s1 > 0 and tr2.marks_s2 > 0 and tr2.marks_s3 == 1
+
+    tr6 = r12.simulate_dynamic_state_trade(
+        ev, m_clean, pool="r1", mode="state", exit_delay_mins=6, horizon_mins=180
+    )
+    assert tr6 is not None
+    assert tr6.exit_reason == "s3_exit"
+    assert tr6.exit_time == entry_t + 76 * MINUTE
+    assert abs(tr6.exit_price - 1.09) < 1e-9
+
+    # 2) 1m safety stop at k=71 (t_mark + 1m) intercepts BEFORE t+2m fill!
+    # Peak is 1.10 -> sl5 = 0.95 > trail20 = 0.88 -> stop_px = 0.95 (safety_sl5)
+    m_stop1 = _build_series(with_s2=True, k71_low=0.90)
+    tr_s1 = r12.simulate_dynamic_state_trade(
+        ev, m_stop1, pool="r1", mode="state", exit_delay_mins=2, horizon_mins=180
+    )
+    assert tr_s1 is not None
+    assert tr_s1.exit_reason == "safety_sl5"
+    assert tr_s1.exit_time == entry_t + 71 * MINUTE
+    assert abs(tr_s1.exit_price - 0.95) < 1e-9
+
+    # 3) Gap below safety stop on the t+2m open bar itself -> credited to safety stop
+    m_gap = _build_series(with_s2=True, k72_open=0.91)
+    tr_gap = r12.simulate_dynamic_state_trade(
+        ev, m_gap, pool="r1", mode="state", exit_delay_mins=2, horizon_mins=180
+    )
+    assert tr_gap is not None
+    assert tr_gap.exit_reason == "safety_sl5"
+    assert tr_gap.exit_time == entry_t + 72 * MINUTE
+    assert abs(tr_gap.exit_price - 0.91) < 1e-9
+
+    # 4) Without S2 latch, S3 at k=70 MUST NOT fire -> holds to 180m timeout
+    m_no_s2 = _build_series(with_s2=False)
+    tr_ns2 = r12.simulate_dynamic_state_trade(
+        ev, m_no_s2, pool="r1", mode="state", exit_delay_mins=2, horizon_mins=180
+    )
+    assert tr_ns2 is not None
+    assert tr_ns2.s2_seen is False
+    assert tr_ns2.exit_reason == "safety_72h"
+
+
+def test_dec54_controls_d_and_d2_and_post_exit_savings():
+    """Verify (d) S2-stratified random, (d2) price-only state, and savings vs (c)."""
+    t0 = datetime(2026, 12, 10, 10, 0, tzinfo=UTC)
+    entry_t = t0 + 2 * MINUTE
+    ev1 = _make_r1_event(t0, symbol="S1-USDT-SWAP", group="normal")
+    ev2 = _make_r1_event(t0 + 2 * HOUR, symbol="S2-USDT-SWAP", group="normal")
+
+    # S1: S2 latches at k=35, funding-only S3 fires at k=70 (exit ~1.10), then crashes
+    # to 0.90 at k=120 -> full state saves money vs (c) and beats (d2) which ignores fr!
+    m1_s1: list[r12.MinuteRow] = []
+    for m in range(-70, r12.STATE_SAFETY_HORIZON_MINS + 10):
+        ts = entry_t + m * MINUTE
+        c = 1.00
+        oic = 1_000_000.0
+        fr = 0.0001
+        delta = 0.0
+        if 25 <= m <= 40:
+            c = 1.06 if m >= 35 else 1.02
+            oic = 960_000.0 if m >= 35 else 1_000_000.0
+            delta = 500.0
+        elif 41 <= m <= 119:
+            c = 1.10
+            oic = 1_010_000.0
+            fr = 0.0010 if m == 70 else 0.0001
+        elif m >= 120:
+            c = 0.90
+            oic = 1_010_000.0
+        m1_s1.append(_m1(ts, c=c, oic=oic, acc=1.0, fr=fr, delta=delta))
+
+    # S2: price +5% at k=35 (NO OI drop -> full state does NOT latch S2), then -4% at
+    # k=70 -> (d2) price-only latches S2 and exits S3, while full state does NOT!
+    e2_t = ev2.t + 2 * MINUTE
+    m1_s2: list[r12.MinuteRow] = []
+    for m in range(-70, r12.STATE_SAFETY_HORIZON_MINS + 10):
+        ts = e2_t + m * MINUTE
+        c = 1.00
+        if 35 <= m <= 65:
+            c = 1.05
+        elif m >= 70:
+            c = 1.01  # px_30m = 1.01/1.05 - 1 = -3.8% <= -3% (d2 S3!)
+        m1_s2.append(_m1(ts, c=c, oic=1_000_000.0, acc=1.0, fr=0.0001, delta=0.0))
+
+    m1_map = {"S1-USDT-SWAP": m1_s1, "S2-USDT-SWAP": m1_s2}
+    sum_a, recs_a = r12.run_dynamic_state_study(
+        [ev1, ev2], [], [], m1_map, n_bootstrap=60, seed=54, random_draws=12
+    )
+    sum_b, recs_b = r12.run_dynamic_state_study(
+        [ev1, ev2], [], [], m1_map, n_bootstrap=60, seed=54, random_draws=12
+    )
+    assert sum_a == sum_b  # deterministic control (d) and bootstrap
+    by_sym = {r.symbol: r for r in recs_a}
+    r_s1 = by_sym["S1-USDT-SWAP"]
+    r_s2 = by_sym["S2-USDT-SWAP"]
+
+    # S1: full state exits via s3_exit on funding spike (~+10%), beats safety stop (c)
+    assert r_s1.exit_reason == "s3_exit"
+    assert r_s1.ctrl_c_exit_reason == "safety_sl5"
+    assert r_s1.ctrl_c_net_8h is not None and r_s1.net_8h > r_s1.ctrl_c_net_8h
+    # (d2) ignores funding -> crashes at k=120 like safety stop (c), NOT k=72!
+    assert r_s1.ctrl_d2_exit_reason == "safety_sl5"
+    assert r_s1.ctrl_d2_net_8h is not None and r_s1.net_8h > r_s1.ctrl_d2_net_8h
+    # (d) stratified random is deterministic and evaluated for S1
+    by_sym_b = {r.symbol: r for r in recs_b}
+    assert r_s1.ctrl_d_net_8h is not None
+    assert r_s1.ctrl_d_net_8h == by_sym_b["S1-USDT-SWAP"].ctrl_d_net_8h
+
+    # S2: (d2) price-only exits S3 on pure price move while full state holds to 72h
+    assert r_s2.exit_reason == "safety_72h"
+    assert r_s2.ctrl_d2_exit_reason == "s3_exit"
+
+    # Post-exit counterfactual savings vs (c) on S3/S4 exits is strictly positive
+    norm_all = sum_a["pools"]["normal"]["slices"]["all"]
+    sv = norm_all["post_exit_savings_vs_c"]["all_s3_s4"]
+    assert sv["n"] == 1
+    assert sv["mean_net_8h"] is not None and sv["mean_net_8h"] > 0.10
+
+
+def test_dec54_paired_bootstrap_ex1205_path_and_underpowered_fallback():
+    """Verify paired CI + drop-best-2, ex-12/05-06 72h path filter, & R1 fallback."""
+
+    def _rec(
+        pool: str,
+        sym: str,
+        t: datetime,
+        *,
+        exit_reason: str = "s3_exit",
+        net_8h: float = 0.08,
+        ctrl_net: float = 0.02,
+    ) -> r12.StateTradeRecord:
+        return r12.StateTradeRecord(
+            pool=pool,
+            symbol=sym,
+            t=t,
+            entry_time=t + 2 * MINUTE,
+            entry_price=1.0,
+            exit_time=t + 2 * HOUR,
+            exit_price=1.08,
+            exit_reason=exit_reason,
+            hold_minutes=118,
+            gross_ret=net_8h + r12.FEE_ROUND_TRIP,
+            carry_8h=0.0,
+            net_8h=net_8h,
+            net_price_only=net_8h,
+            s2_seen=(exit_reason == "s3_exit"),
+            s2_first_min=35 if exit_reason == "s3_exit" else None,
+            s2_short_liq_flag=False,
+            trigger_min=70 if exit_reason in ("s3_exit", "s4_exit") else None,
+            marks_s1=5,
+            marks_s2=3,
+            marks_s3=1 if exit_reason == "s3_exit" else 0,
+            marks_s4=1 if exit_reason == "s4_exit" else 0,
+            marks_neutral=1,
+            liq_1m=True,
+            dv7_usd=2_000_000.0,
+            ctrl_a_net_8h=ctrl_net,
+            ctrl_a_net_price=ctrl_net,
+            ctrl_b_net_8h=ctrl_net,
+            ctrl_b_net_price=ctrl_net,
+            ctrl_c_exit_reason="safety_72h",
+            ctrl_c_exit_price=1.02,
+            ctrl_c_net_8h=ctrl_net,
+            ctrl_c_net_price=ctrl_net,
+            ctrl_d_net_8h=ctrl_net,
+            ctrl_d_net_price=ctrl_net,
+            ctrl_d2_exit_reason="safety_72h",
+            ctrl_d2_net_8h=ctrl_net,
+            ctrl_d2_net_price=ctrl_net,
+        )
+
+    # 1) R1 with only 4 S3/S4 exits -> underpowered (<15 total, <5 per half)
+    r1_small = [
+        _rec("r1", f"R{i}-USDT-SWAP", datetime(2026, 11, 15 + i, 12, 0, tzinfo=UTC))
+        for i in range(4)
+    ]
+    s_r1_small = r12._summarize_state_pool(r1_small, n_bootstrap=100, seed=54)
+    assert s_r1_small["powered"] is False
+    assert s_r1_small["s3_s4_exits_total"] == 4
+
+    # 2) R1 with 16 S3/S4 exits (8 half1 + 8 half2) -> powered!
+    r1_big = [
+        _rec("r1", f"H1_{i}-USDT-SWAP", datetime(2026, 11, 15 + i, 12, 0, tzinfo=UTC))
+        for i in range(8)
+    ] + [
+        _rec("r1", f"H2_{i}-USDT-SWAP", datetime(2026, 12, 8 + i, 12, 0, tzinfo=UTC))
+        for i in range(8)
+    ]
+    s_r1_big = r12._summarize_state_pool(r1_big, n_bootstrap=100, seed=54)
+    assert s_r1_big["powered"] is True
+    assert s_r1_big["s3_s4_exits_half1"] == 8 and s_r1_big["s3_s4_exits_half2"] == 8
+
+    # 3) Normal pool: 12 half1 + 12 half2 winning trades (+6% vs all 5 controls) PLUS
+    # 2 Dec-03 trades whose 72h path overlaps 12-05/06 with bad -50% state return!
+    norm_recs: list[r12.StateTradeRecord] = []
+    for i in range(12):
+        norm_recs.append(
+            _rec(
+                "normal",
+                f"N1_{i}-USDT-SWAP",
+                datetime(2026, 11, 15 + i, 10, 0, tzinfo=UTC),
+                net_8h=0.08,
+                ctrl_net=0.02,
+            )
+        )
+        norm_recs.append(
+            _rec(
+                "normal",
+                f"N2_{i}-USDT-SWAP",
+                datetime(2026, 12, 8 + i, 10, 0, tzinfo=UTC),
+                net_8h=0.08,
+                ctrl_net=0.02,
+            )
+        )
+    # Dec-03 12:00 + 72h = Dec-06 12:00 -> touches 12-05/06 -> excluded by path filter
+    for j in range(2):
+        norm_recs.append(
+            _rec(
+                "normal",
+                f"X{j}-USDT-SWAP",
+                datetime(2026, 12, 3, 12 + j, 0, tzinfo=UTC),
+                net_8h=-0.50,
+                ctrl_net=0.02,
+            )
+        )
+    s_norm = r12._summarize_state_pool(norm_recs, n_bootstrap=200, seed=54)
+    assert s_norm["powered"] is True
+    assert s_norm["slices"]["all"]["n"] == 26
+    assert s_norm["slices"]["ex_1205_06_path"]["n"] == 24
+    # In ex_1205_06_path, state beats ALL 5 controls (a, b, c, d, d2) by +6%
+    ex_blk = s_norm["slices"]["ex_1205_06_path"]
+    for ck in r12.STATE_CONTROL_KEYS:
+        assert ex_blk["controls"][ck]["beats_ci95"] is True
+        assert ex_blk["controls"][ck]["beats_drop2"] is True
+    # Note: half1 includes the 2 Dec-03 -50% trades -> half1 fails, so overall fails
+    assert s_norm["passed"] is False
+
+    # Remove the 2 Dec-03 outliers -> all 3 slices (half1, half2, ex_1205_06_path) pass!
+    s_norm_clean = r12._summarize_state_pool(norm_recs[:-2], n_bootstrap=200, seed=54)
+    assert s_norm_clean["passed"] is True
+    assert s_norm_clean["failed"] == []
+    # State time shares sum to ~1.0
+    sh = s_norm_clean["slices"]["all"]["state_time_shares"]
+    assert abs(sh["S1"] + sh["S2"] + sh["S3"] + sh["S4"] + sh["neutral"] - 1.0) < 1e-3
