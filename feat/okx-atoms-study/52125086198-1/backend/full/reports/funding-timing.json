@@ -1,0 +1,20 @@
+{
+  "input_rows": 11520,
+  "outputs": 1441,
+  "baseline_revision": "adcbc01",
+  "transport": "in-process ASGI, real disposable DB; includes response JSON serialization",
+  "baseline_sql_statements": 1,
+  "new_sql_statements": 2,
+  "baseline_ms": [
+    156.76834700002473,
+    153.4545419999631,
+    151.82087599998795
+  ],
+  "new_ms": [
+    222.37901400001192,
+    220.5945040000188,
+    220.05954699994845
+  ],
+  "baseline_median_ms": 153.4545419999631,
+  "new_median_ms": 220.5945040000188
+}
