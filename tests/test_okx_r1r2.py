@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import gc
 import json
+import weakref
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1038,3 +1040,175 @@ def test_dec54_paired_bootstrap_ex1205_path_and_underpowered_fallback():
     # State time shares sum to ~1.0
     sh = s_norm_clean["slices"]["all"]["state_time_shares"]
     assert abs(sh["S1"] + sh["S2"] + sh["S3"] + sh["S4"] + sh["neutral"] - 1.0) < 1e-3
+
+
+class _TrackedList(list):
+    """Weakref-able list used to prove per-symbol 15m/1m frames are released."""
+
+
+def test_streaming_releases_per_symbol_frames_and_matches_in_memory(tmp_path: Path):
+    """Verify 1-symbol streaming releases frames, calls loader once & matches in-mem."""
+    t_a = datetime(2026, 12, 10, 7, 30, tzinfo=UTC)
+    t_b = datetime(2026, 12, 11, 10, 30, tzinfo=UTC)
+    t_c = datetime(2026, 12, 12, 12, 30, tzinfo=UTC)
+
+    def _build_sym_data(
+        t_trig: datetime,
+        *,
+        is_short_keg: bool,
+        with_s2_s3: bool,
+        crash_at_k: int | None = None,
+    ) -> tuple[list[r12.Bar15], list[r12.MinuteRow]]:
+        b15 = _build_bars15_history(t_trig + 4 * DAY, days=10, base_c=1.0, base_oic=1e6)
+        tb_s = r12.floor_15m(t_trig - BAR15) - BAR15
+        fr_s = -0.0008 if is_short_keg else 0.0001
+        oic_s = 1_060_000.0 if is_short_keg else 1_000_000.0
+        b15[tb_s] = _b15(tb_s, c=1.0, acc=0.80, oic=oic_s, fr=fr_s)
+        entry_t = t_trig + 2 * MINUTE
+        m1: list[r12.MinuteRow] = []
+        for m in range(-70, r12.STATE_SAFETY_HORIZON_MINS + 10):
+            ts = entry_t + m * MINUTE
+            c = 1.0
+            oic = oic_s
+            acc = 0.80
+            fr = fr_s
+            delta = 0.0
+            if m == -2:
+                # Trigger minute t_trig: +4% above t_trig - 15m
+                c = 1.04
+            elif m >= 0:
+                c = 1.04
+                fr = -0.0004 if is_short_keg else 0.0001
+                if with_s2_s3 and 25 <= m <= 40:
+                    c = 1.10 if m >= 35 else 1.05
+                    oic = 950_000.0 if m >= 35 else oic_s
+                    delta = 600.0
+                elif with_s2_s3 and m >= 41:
+                    c = 1.14
+                    fr = 0.0010 if m == 70 else -0.0004
+                if crash_at_k is not None and m >= crash_at_k:
+                    c = 0.88
+            m1.append(_m1(ts, c=c, oic=oic, acc=acc, fr=fr, delta=delta))
+        return list(b15.values()), m1
+
+    # 1) Verify _precompute_random_exit_table matches simulate_dynamic_state_trade
+    #    bit-for-bit across EVERY 5m step (incl. 8h settlement & safety-stop boundary)
+    _, m1_probe = _build_sym_data(
+        t_a, is_short_keg=True, with_s2_s3=True, crash_at_k=92
+    )
+    m1_probe_map = {r.time: r for r in m1_probe}
+    ev_probe = _make_r1_event(t_a, symbol="AAA-USDT-SWAP", group="short_keg")
+    tbl = r12._precompute_random_exit_table(
+        ev_probe, m1_probe_map, exit_delay_mins=2, horizon_mins=300
+    )
+    assert tbl is not None
+    for sched in range(5, 300, 5):
+        ref_tr = r12.simulate_dynamic_state_trade(
+            ev_probe,
+            m1_probe_map,
+            pool="r1",
+            mode="random_at",
+            exit_delay_mins=2,
+            scheduled_exit_min=sched,
+            horizon_mins=300,
+        )
+        v8, vp = tbl.lookup(sched)
+        assert ref_tr is not None and v8 is not None and vp is not None
+        assert abs(v8 - ref_tr.net_8h) < 1e-12
+        assert abs(vp - ref_tr.net_price_only) < 1e-12
+
+    # 2) Build 3-symbol + excluded-BTC dataset and compute reference in-memory outputs
+    b_a, m_a = _build_sym_data(t_a, is_short_keg=True, with_s2_s3=True, crash_at_k=120)
+    b_b, m_b = _build_sym_data(t_b, is_short_keg=False, with_s2_s3=True, crash_at_k=140)
+    b_c, m_c = _build_sym_data(t_c, is_short_keg=True, with_s2_s3=False, crash_at_k=90)
+    b15_mem = {
+        "BTC-USDT-SWAP": b_a,
+        "AAA-USDT-SWAP": b_a,
+        "BBB-USDT-SWAP": b_b,
+        "CCC-USDT-SWAP": b_c,
+    }
+    m1_mem = {
+        "BTC-USDT-SWAP": m_a,
+        "AAA-USDT-SWAP": m_a,
+        "BBB-USDT-SWAP": m_b,
+        "CCC-USDT-SWAP": m_c,
+    }
+
+    ref_8h, ref_evs, ref_trs = r12.run_variant_on_data(
+        b15_mem, m1_mem, funding_interval_hours=8, n_bootstrap=60, seed=53
+    )
+    ref_4h, _, _ = r12.run_variant_on_data(
+        b15_mem, m1_mem, funding_interval_hours=4, n_bootstrap=60, seed=53
+    )
+    ref_state_sum, ref_state_trs = r12.run_dynamic_state_study(
+        ref_evs,
+        [t for t in ref_trs if t.model == "paired"],
+        [t for t in ref_trs if t.model == "bracket"],
+        m1_mem,
+        n_bootstrap=60,
+        seed=53,
+        random_draws=12,
+    )
+
+    # 3) Stream one symbol at a time; assert loader called once & previous frames freed
+    load_counts: dict[str, int] = {}
+    live_refs: list[tuple[str, weakref.ref[object], weakref.ref[object]]] = []
+
+    def _loader(sym: str) -> tuple[list[r12.Bar15], list[r12.MinuteRow]]:
+        gc.collect()
+        for prev_sym, b_ref, m_ref in live_refs:
+            assert b_ref() is None, f"15m frame for {prev_sym} still alive before {sym}"
+            assert m_ref() is None, f"1m frame for {prev_sym} still alive before {sym}"
+        load_counts[sym] = load_counts.get(sym, 0) + 1
+        b_copy = _TrackedList(b15_mem[sym])
+        m_copy = _TrackedList(m1_mem[sym])
+        live_refs.append((sym, weakref.ref(b_copy), weakref.ref(m_copy)))
+        return b_copy, m_copy
+
+    st_sum, st_evs, st_trs, st_state_trs = r12.run_study_streaming(
+        ["CCC-USDT-SWAP", "BTC-USDT-SWAP", "AAA-USDT-SWAP", "BBB-USDT-SWAP"],
+        _loader,
+        n_bootstrap=60,
+        seed=53,
+        state_random_draws=12,
+    )
+    gc.collect()
+    for sym, b_ref, m_ref in live_refs:
+        assert b_ref() is None and m_ref() is None, f"frame for {sym} leaked"
+    assert load_counts == {
+        "AAA-USDT-SWAP": 1,
+        "BBB-USDT-SWAP": 1,
+        "CCC-USDT-SWAP": 1,
+    }
+
+    assert st_sum["funding_8h"] == ref_8h
+    assert st_sum["funding_4h"] == ref_4h
+    assert st_sum["dynamic_state_54"] == ref_state_sum
+    assert st_evs == ref_evs
+    assert st_trs == ref_trs
+    assert st_state_trs == ref_state_trs
+
+    # 4) Cache compatibility: iter_symbol_data streams existing cache files cleanly
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    for sym, d_str in (
+        ("AAA-USDT-SWAP", "20261210"),
+        ("BBB-USDT-SWAP", "20261211"),
+    ):
+        r12.save_bars15_cache(cache_dir, sym, b15_mem[sym])
+        r12.save_m1_day_cache(cache_dir, sym, d_str, m1_mem[sym])
+    (cache_dir / "symbols.json").write_text(
+        json.dumps(["BBB-USDT-SWAP", "AAA-USDT-SWAP"])
+    )
+    (cache_dir / "m1_manifest.json").write_text(
+        json.dumps({"AAA-USDT-SWAP": ["20261210"], "BBB-USDT-SWAP": ["20261211"]})
+    )
+
+    async def _collect_syms() -> list[str]:
+        seen: list[str] = []
+        async for sym, b_rows, m_rows in r12.iter_symbol_data(tmp_path, offline=True):
+            assert b_rows and m_rows
+            seen.append(sym)
+        return seen
+
+    assert asyncio.run(_collect_syms()) == ["AAA-USDT-SWAP", "BBB-USDT-SWAP"]

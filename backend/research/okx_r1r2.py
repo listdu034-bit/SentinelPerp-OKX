@@ -32,12 +32,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import csv
+import gc
 import gzip
 import json
 import math
+from array import array
 from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -2626,6 +2628,656 @@ def run_dynamic_state_study(
     return state_summary, [*pool_records["r1"], *pool_records["normal"]]
 
 
+@dataclass(slots=True)
+class _RandomExitTable:
+    """Compact 5-minute random-exit outcome lookup for control (d)."""
+
+    c_net_8h: float | None
+    c_net_price: float | None
+    net_8h: array
+    net_price: array
+
+    def lookup(self, sched_min: int | None) -> tuple[float | None, float | None]:
+        if sched_min is None:
+            return self.c_net_8h, self.c_net_price
+        if sched_min > 0 and sched_min % STATE_CHECK_STEP_MINS == 0:
+            idx = sched_min // STATE_CHECK_STEP_MINS - 1
+            if 0 <= idx < len(self.net_8h):
+                v8 = self.net_8h[idx]
+                if math.isnan(v8):
+                    return None, None
+                return v8, self.net_price[idx]
+        return self.c_net_8h, self.c_net_price
+
+
+def _precompute_random_exit_table(
+    ev: SignalEvent,
+    m1_by_ts: Mapping[datetime, MinuteRow],
+    *,
+    exit_delay_mins: int = STATE_EXIT_DELAY_PRIMARY_MINS,
+    interval_hours: int = 8,
+    horizon_mins: int = STATE_SAFETY_HORIZON_MINS,
+) -> _RandomExitTable | None:
+    """Precompute exact 5m control-(d) outcomes in one scan so 1m rows can be freed."""
+    entry_t = ev.t + ENTRY_DELAY_MINS * MINUTE
+    entry = _entry_price_at(m1_by_ts, entry_t)
+    if entry is None:
+        return None
+
+    sl5_px = entry * (1.0 - STATE_SAFETY_SL_PCT)
+    peak = entry
+    last_c: float | None = entry
+    miss = 0
+    cum_carry = 0.0
+    next_settle = entry_t.replace(minute=0, second=0, microsecond=0)
+    if next_settle <= entry_t:
+        next_settle += HOUR
+    while interval_hours > 0 and next_settle.hour % interval_hours != 0:
+        next_settle += HOUR
+
+    fill_px_arr: list[float] = []
+    carry_arr: list[float] = []
+    c_stop_k = horizon_mins
+    c_net_8h: float | None = None
+    c_net_price: float | None = None
+
+    for k in range(horizon_mins):
+        bar_t = entry_t + k * MINUTE
+        while interval_hours > 0 and next_settle <= bar_t:
+            fr_s: float | None = None
+            for back in range(6):
+                probe = m1_by_ts.get(next_settle - back * MINUTE)
+                if (
+                    probe is not None
+                    and probe.funding_status == "VALID"
+                    and probe.funding_rate is not None
+                ):
+                    fr_s = probe.funding_rate
+                    break
+            if fr_s is not None:
+                cum_carry += -fr_s
+            next_settle += interval_hours * HOUR
+
+        r = m1_by_ts.get(bar_t)
+        c = r.price_close if r is not None else None
+        if c is not None:
+            last_c = c
+            miss = 0
+        else:
+            miss += 1
+            if miss > FFILL_PRICE_MINS:
+                last_c = None
+        h_eff = r.price_high if (r is not None and r.price_high is not None) else last_c
+        l_eff = r.price_low if (r is not None and r.price_low is not None) else last_c
+
+        op = _entry_price_at(m1_by_ts, bar_t)
+        fill_px = op if op is not None else last_c
+        fill_px_arr.append(math.nan if fill_px is None else fill_px)
+        carry_arr.append(cum_carry)
+
+        trail20_px = peak * (1.0 - STATE_SAFETY_TRAIL_PCT)
+        stop_px = max(sl5_px, trail20_px)
+        if l_eff is not None and l_eff <= stop_px:
+            c_stop_k = k
+            gross_c = stop_px / entry - 1.0
+            c_net_8h = gross_c + cum_carry - FEE_ROUND_TRIP
+            c_net_price = gross_c - FEE_ROUND_TRIP
+            break
+
+        if h_eff is not None and h_eff > peak:
+            peak = h_eff
+
+    if c_stop_k == horizon_mins:
+        end_c = _horizon_close(m1_by_ts, entry_t + (horizon_mins - 1) * MINUTE)
+        if end_c is not None:
+            gross_c = end_c / entry - 1.0
+            carry_end, _ = compute_settlement_carry(
+                m1_by_ts,
+                entry_t,
+                entry_t + horizon_mins * MINUTE,
+                side=1,
+                interval_hours=interval_hours,
+            )
+            c_net_8h = gross_c + carry_end - FEE_ROUND_TRIP
+            c_net_price = gross_c - FEE_ROUND_TRIP
+
+    n_bars = len(fill_px_arr)
+    max_sched = min(c_stop_k - 1, n_bars - 1 - exit_delay_mins)
+    net_8h_out = array("d")
+    net_px_out = array("d")
+    c8_fallback = math.nan if c_net_8h is None else c_net_8h
+    cp_fallback = math.nan if c_net_price is None else c_net_price
+
+    for sched in range(STATE_CHECK_STEP_MINS, max_sched + 1, STATE_CHECK_STEP_MINS):
+        v8 = c8_fallback
+        vp = cp_fallback
+        for j in range(sched + exit_delay_mins, n_bars):
+            px = fill_px_arr[j]
+            if not math.isnan(px):
+                g = px / entry - 1.0
+                v8 = g + carry_arr[j] - FEE_ROUND_TRIP
+                vp = g - FEE_ROUND_TRIP
+                break
+        net_8h_out.append(v8)
+        net_px_out.append(vp)
+
+    return _RandomExitTable(
+        c_net_8h=c_net_8h,
+        c_net_price=c_net_price,
+        net_8h=net_8h_out,
+        net_price=net_px_out,
+    )
+
+
+def _evaluate_symbol_variant(
+    sym: str,
+    bars15: Sequence[Bar15],
+    m1: Sequence[MinuteRow],
+    m1_by_ts: Mapping[datetime, MinuteRow],
+    *,
+    funding_interval_hours: int,
+    event_start: datetime,
+    event_end: datetime,
+    min_acc_samples: int,
+    min_p30_bars: int,
+    min_dv24_mins: int,
+    min_dv7_windows: int,
+) -> tuple[
+    list[SignalEvent],
+    list[SignalEvent],
+    list[TradeRecord],
+    list[TradeRecord],
+    list[SignalEvent],
+    dict[str, int],
+]:
+    """Detect and simulate one symbol for one funding interval (8h or 4h)."""
+    r1_evs, r2_evs, sym_counts = detect_events_for_symbol(
+        sym,
+        bars15,
+        m1,
+        funding_interval_hours=funding_interval_hours,
+        event_start=event_start,
+        event_end=event_end,
+        min_acc_samples=min_acc_samples,
+        min_p30_bars=min_p30_bars,
+        min_dv24_mins=min_dv24_mins,
+        min_dv7_windows=min_dv7_windows,
+    )
+    counts: dict[str, int] = defaultdict(int, sym_counts)
+    r2_crowded_times = [e.t for e in r2_evs if e.group == "crowded"]
+
+    all_events: list[SignalEvent] = []
+    r2_kept: list[SignalEvent] = []
+    r1_kept: list[SignalEvent] = []
+    paired_trades: list[TradeRecord] = []
+    bracket_trades: list[TradeRecord] = []
+
+    for ev in r2_evs:
+        entry_t = ev.t + ENTRY_DELAY_MINS * MINUTE
+        if interval_crosses_downtime(entry_t, entry_t + HORIZON_48H_MINS * MINUTE):
+            counts["r2_censored_downtime"] += 1
+            continue
+        if fill_r2_outcome(ev, m1_by_ts, interval_hours=funding_interval_hours):
+            r2_kept.append(ev)
+            all_events.append(ev)
+        else:
+            counts["r2_missing_outcome"] += 1
+
+    for ev in r1_evs:
+        entry_t = ev.t + ENTRY_DELAY_MINS * MINUTE
+        if interval_crosses_downtime(entry_t, entry_t + HORIZON_72H_MINS * MINUTE):
+            counts["r1_censored_downtime"] += 1
+            continue
+        tr_p = simulate_r1_paired_trade(
+            ev,
+            m1_by_ts,
+            r2_times=r2_crowded_times,
+            interval_hours=funding_interval_hours,
+        )
+        tr_b = simulate_r1_bracket_trade(
+            ev,
+            m1_by_ts,
+            interval_hours=funding_interval_hours,
+        )
+        if tr_p is not None:
+            paired_trades.append(tr_p)
+        if tr_b is not None:
+            bracket_trades.append(tr_b)
+        if tr_p is not None or tr_b is not None:
+            all_events.append(ev)
+            r1_kept.append(ev)
+        else:
+            counts["r1_missing_outcome"] += 1
+
+    return all_events, r2_kept, paired_trades, bracket_trades, r1_kept, dict(counts)
+
+
+def _summarize_variant_compact(
+    *,
+    funding_interval_hours: int,
+    symbols_count: int,
+    counts: Mapping[str, int],
+    paired_trades: Sequence[TradeRecord],
+    bracket_trades: Sequence[TradeRecord],
+    r2_all: Sequence[SignalEvent],
+    n_bootstrap: int,
+    seed: int,
+) -> dict[str, Any]:
+    slices_out: dict[str, Any] = {}
+    for s_idx, s_name in enumerate(SLICE_NAMES):
+        base_seed = seed + funding_interval_hours * 10_000 + s_idx * 100
+        slices_out[s_name] = {
+            "r1_paired": _summarize_r1_model(
+                paired_trades,
+                slice_name=s_name,
+                n_bootstrap=n_bootstrap,
+                seed=base_seed,
+            ),
+            "r1_bracket": _summarize_r1_model(
+                bracket_trades,
+                slice_name=s_name,
+                n_bootstrap=n_bootstrap,
+                seed=base_seed + 20,
+            ),
+            "r2": _summarize_r2(
+                r2_all, slice_name=s_name, n_bootstrap=n_bootstrap, seed=base_seed + 40
+            ),
+        }
+    return {
+        "funding_interval_hours": funding_interval_hours,
+        "symbols_count": symbols_count,
+        "counts": dict(counts),
+        "slices": slices_out,
+    }
+
+
+def _evaluate_symbol_state_records(
+    r1_events: Sequence[SignalEvent],
+    paired_trades: Sequence[TradeRecord],
+    bracket_trades: Sequence[TradeRecord],
+    m1_by_ts: Mapping[datetime, MinuteRow],
+) -> tuple[dict[str, list[StateTradeRecord]], dict[str, list[_RandomExitTable]]]:
+    """Run Decision 54 v2 per-symbol simulation + precompute compact (d) lookup."""
+    paired_idx = {(tr.symbol, tr.t): tr for tr in paired_trades}
+    bracket_idx = {(tr.symbol, tr.t): tr for tr in bracket_trades}
+    recs: dict[str, list[StateTradeRecord]] = {"r1": [], "normal": []}
+    tables: dict[str, list[_RandomExitTable]] = {"r1": [], "normal": []}
+
+    for ev in r1_events:
+        if ev.signal != "R1" or ev.group not in ("short_keg", "normal"):
+            continue
+        pool = "r1" if ev.group == "short_keg" else "normal"
+        tr_s = simulate_dynamic_state_trade(
+            ev,
+            m1_by_ts,
+            pool=pool,
+            mode="state",
+            exit_delay_mins=STATE_EXIT_DELAY_PRIMARY_MINS,
+        )
+        if tr_s is None:
+            continue
+
+        tr_6m = simulate_dynamic_state_trade(
+            ev,
+            m1_by_ts,
+            pool=pool,
+            mode="state",
+            exit_delay_mins=STATE_EXIT_DELAY_SENS_MINS,
+        )
+        if tr_6m is not None:
+            tr_s.t6m_exit_reason = tr_6m.exit_reason
+            tr_s.t6m_net_8h = tr_6m.net_8h
+            tr_s.t6m_net_price_only = tr_6m.net_price_only
+
+        tr_a = paired_idx.get((ev.symbol, ev.t))
+        if tr_a is not None:
+            tr_s.ctrl_a_net_8h = tr_a.net_ret
+            tr_s.ctrl_a_net_price = tr_a.gross_ret - FEE_ROUND_TRIP
+
+        tr_b = bracket_idx.get((ev.symbol, ev.t))
+        if tr_b is not None:
+            tr_s.ctrl_b_net_8h = tr_b.net_ret
+            tr_s.ctrl_b_net_price = tr_b.gross_ret - FEE_ROUND_TRIP
+
+        tr_c = simulate_dynamic_state_trade(ev, m1_by_ts, pool=pool, mode="safety_only")
+        if tr_c is not None:
+            tr_s.ctrl_c_exit_reason = tr_c.exit_reason
+            tr_s.ctrl_c_exit_price = tr_c.exit_price
+            tr_s.ctrl_c_net_8h = tr_c.net_8h
+            tr_s.ctrl_c_net_price = tr_c.net_price_only
+
+        tr_d2 = simulate_dynamic_state_trade(
+            ev,
+            m1_by_ts,
+            pool=pool,
+            mode="price_only",
+            exit_delay_mins=STATE_EXIT_DELAY_PRIMARY_MINS,
+        )
+        if tr_d2 is not None:
+            tr_s.ctrl_d2_exit_reason = tr_d2.exit_reason
+            tr_s.ctrl_d2_net_8h = tr_d2.net_8h
+            tr_s.ctrl_d2_net_price = tr_d2.net_price_only
+
+        tbl = _precompute_random_exit_table(
+            ev,
+            m1_by_ts,
+            exit_delay_mins=STATE_EXIT_DELAY_PRIMARY_MINS,
+        )
+        assert tbl is not None
+        recs[pool].append(tr_s)
+        tables[pool].append(tbl)
+
+    return recs, tables
+
+
+def _finalize_dynamic_state_compact(
+    pool_records: Mapping[str, list[StateTradeRecord]],
+    pool_tables: Mapping[str, list[_RandomExitTable]],
+    *,
+    n_bootstrap: int,
+    seed: int,
+    random_draws: int,
+) -> tuple[dict[str, Any], list[StateTradeRecord]]:
+    """Populate control (d) from compact lookup tables and summarize both pools."""
+    for p_idx, pool in enumerate(("r1", "normal")):
+        recs = pool_records[pool]
+        tbls = pool_tables[pool]
+        s2_yes = [r for r in recs if r.s2_seen]
+        s2_no = [r for r in recs if not r.s2_seen]
+        delays_s2 = [
+            r.trigger_min - r.s2_first_min
+            for r in s2_yes
+            if r.exit_reason in ("s3_exit", "s4_exit")
+            and r.trigger_min is not None
+            and r.s2_first_min is not None
+            and r.trigger_min >= r.s2_first_min
+        ]
+        mins_no_s2 = [
+            r.trigger_min
+            for r in s2_no
+            if r.exit_reason in ("s3_exit", "s4_exit") and r.trigger_min is not None
+        ]
+        p_exit_s2 = len(delays_s2) / len(s2_yes) if s2_yes else 0.0
+        p_exit_no = len(mins_no_s2) / len(s2_no) if s2_no else 0.0
+
+        rng = Random(seed + 54_000 + p_idx * 1000)
+        for tr_s, tbl in zip(recs, tbls, strict=True):
+            draws_8h: list[float] = []
+            draws_px: list[float] = []
+            for _ in range(max(1, random_draws)):
+                if tr_s.s2_seen and tr_s.s2_first_min is not None:
+                    fire = bool(delays_s2) and (rng.random() < p_exit_s2)
+                    sched = (
+                        (tr_s.s2_first_min + rng.choice(delays_s2)) if fire else None
+                    )
+                else:
+                    fire = bool(mins_no_s2) and (rng.random() < p_exit_no)
+                    sched = rng.choice(mins_no_s2) if fire else None
+
+                v8, vp = tbl.lookup(sched)
+                if v8 is not None:
+                    draws_8h.append(v8)
+                if vp is not None:
+                    draws_px.append(vp)
+            if draws_8h:
+                tr_s.ctrl_d_net_8h = round(sum(draws_8h) / len(draws_8h), 6)
+            if draws_px:
+                tr_s.ctrl_d_net_price = round(sum(draws_px) / len(draws_px), 6)
+
+    sum_r1 = _summarize_state_pool(
+        pool_records["r1"], n_bootstrap=n_bootstrap, seed=seed + 54_100
+    )
+    sum_norm = _summarize_state_pool(
+        pool_records["normal"], n_bootstrap=n_bootstrap, seed=seed + 54_500
+    )
+    r1_underpowered = not sum_r1["powered"]
+    primary_pool = "normal" if r1_underpowered else "r1"
+    primary_summary = sum_norm if r1_underpowered else sum_r1
+
+    state_summary = {
+        "study": "decision_54_v2_frozen_dynamic_position_state",
+        "primary_pool": primary_pool,
+        "r1_underpowered": r1_underpowered,
+        "passed_overall": bool(primary_summary["passed"]),
+        "primary_failed": list(primary_summary["failed"]),
+        "parameters": {
+            "state_check_step_mins": STATE_CHECK_STEP_MINS,
+            "exit_delay_primary_mins": STATE_EXIT_DELAY_PRIMARY_MINS,
+            "exit_delay_sens_mins": STATE_EXIT_DELAY_SENS_MINS,
+            "safety_sl_pct": STATE_SAFETY_SL_PCT,
+            "safety_trail_pct": STATE_SAFETY_TRAIL_PCT,
+            "safety_horizon_mins": STATE_SAFETY_HORIZON_MINS,
+            "funding_exit_rate": STATE_FUNDING_EXIT_RATE,
+            "random_draws_per_trade": random_draws,
+            "min_r1_exits_total": STATE_MIN_EXITS_TOTAL,
+            "min_r1_exits_per_half": STATE_MIN_EXITS_PER_HALF,
+        },
+        "pools": {
+            "r1": sum_r1,
+            "normal": sum_norm,
+        },
+    }
+    return state_summary, [*pool_records["r1"], *pool_records["normal"]]
+
+
+class StudyAccumulator:
+    """Streaming per-symbol accumulator that retains only compact event/trade rows."""
+
+    def __init__(
+        self,
+        *,
+        event_start: datetime = EVENT_START,
+        event_end: datetime = EVENT_END,
+        n_bootstrap: int = DEFAULT_BOOTSTRAP,
+        seed: int = DEFAULT_SEED,
+        min_acc_samples: int = MIN_ACC_SAMPLES_7D,
+        min_p30_bars: int = MIN_P30_BARS_20D,
+        min_dv24_mins: int = MIN_DV24_MINS,
+        min_dv7_windows: int = MIN_DV7_WINDOWS,
+        state_random_draws: int = STATE_RANDOM_DRAWS,
+    ) -> None:
+        self.event_start = event_start
+        self.event_end = event_end
+        self.n_bootstrap = n_bootstrap
+        self.seed = seed
+        self.min_acc_samples = min_acc_samples
+        self.min_p30_bars = min_p30_bars
+        self.min_dv24_mins = min_dv24_mins
+        self.min_dv7_windows = min_dv7_windows
+        self.state_random_draws = state_random_draws
+
+        self._v8_events: list[SignalEvent] = []
+        self._v8_paired: list[TradeRecord] = []
+        self._v8_bracket: list[TradeRecord] = []
+        self._v8_r2: list[SignalEvent] = []
+        self._v8_counts: dict[str, int] = defaultdict(int)
+        self._v8_symbols = 0
+
+        self._v4_paired: list[TradeRecord] = []
+        self._v4_bracket: list[TradeRecord] = []
+        self._v4_r2: list[SignalEvent] = []
+        self._v4_counts: dict[str, int] = defaultdict(int)
+        self._v4_symbols = 0
+
+        self._state_records: dict[str, list[StateTradeRecord]] = {
+            "r1": [],
+            "normal": [],
+        }
+        self._state_tables: dict[str, list[_RandomExitTable]] = {
+            "r1": [],
+            "normal": [],
+        }
+
+    def record_excluded_symbol(self) -> None:
+        self._v8_counts["excluded_symbols"] += 1
+        self._v4_counts["excluded_symbols"] += 1
+
+    def add_symbol(
+        self,
+        sym: str,
+        bars15: Sequence[Bar15],
+        m1: Sequence[MinuteRow],
+    ) -> None:
+        """Process one symbol end-to-end and drop its 15m/1m frames upon return."""
+        if sym in EXCLUDED_SYMBOLS:
+            self.record_excluded_symbol()
+            return
+        if not bars15 or not m1:
+            return
+
+        m1_by_ts = {r.time: r for r in m1}
+
+        # 8h primary variant
+        self._v8_symbols += 1
+        evs8, r2_8, p8, b8, r1_8, cnt8 = _evaluate_symbol_variant(
+            sym,
+            bars15,
+            m1,
+            m1_by_ts,
+            funding_interval_hours=8,
+            event_start=self.event_start,
+            event_end=self.event_end,
+            min_acc_samples=self.min_acc_samples,
+            min_p30_bars=self.min_p30_bars,
+            min_dv24_mins=self.min_dv24_mins,
+            min_dv7_windows=self.min_dv7_windows,
+        )
+        self._v8_events.extend(evs8)
+        self._v8_r2.extend(r2_8)
+        self._v8_paired.extend(p8)
+        self._v8_bracket.extend(b8)
+        for k, v in cnt8.items():
+            self._v8_counts[k] += v
+
+        # 4h sensitivity variant
+        self._v4_symbols += 1
+        _, r2_4, p4, b4, _, cnt4 = _evaluate_symbol_variant(
+            sym,
+            bars15,
+            m1,
+            m1_by_ts,
+            funding_interval_hours=4,
+            event_start=self.event_start,
+            event_end=self.event_end,
+            min_acc_samples=self.min_acc_samples,
+            min_p30_bars=self.min_p30_bars,
+            min_dv24_mins=self.min_dv24_mins,
+            min_dv7_windows=self.min_dv7_windows,
+        )
+        self._v4_r2.extend(r2_4)
+        self._v4_paired.extend(p4)
+        self._v4_bracket.extend(b4)
+        for k, v in cnt4.items():
+            self._v4_counts[k] += v
+
+        # Decision 54 v2 dynamic state machine on this symbol's 8h R1 + normal entries
+        st_recs, st_tbls = _evaluate_symbol_state_records(r1_8, p8, b8, m1_by_ts)
+        for pool in ("r1", "normal"):
+            self._state_records[pool].extend(st_recs[pool])
+            self._state_tables[pool].extend(st_tbls[pool])
+
+    def finalize(
+        self,
+    ) -> tuple[
+        dict[str, Any], list[SignalEvent], list[TradeRecord], list[StateTradeRecord]
+    ]:
+        """Aggregate compact rows, populate control (d), and run all bootstraps."""
+        primary = _summarize_variant_compact(
+            funding_interval_hours=8,
+            symbols_count=self._v8_symbols,
+            counts=self._v8_counts,
+            paired_trades=self._v8_paired,
+            bracket_trades=self._v8_bracket,
+            r2_all=self._v8_r2,
+            n_bootstrap=self.n_bootstrap,
+            seed=self.seed,
+        )
+        sens_4h = _summarize_variant_compact(
+            funding_interval_hours=4,
+            symbols_count=self._v4_symbols,
+            counts=self._v4_counts,
+            paired_trades=self._v4_paired,
+            bracket_trades=self._v4_bracket,
+            r2_all=self._v4_r2,
+            n_bootstrap=self.n_bootstrap,
+            seed=self.seed,
+        )
+        state_summary, state_trades = _finalize_dynamic_state_compact(
+            self._state_records,
+            self._state_tables,
+            n_bootstrap=self.n_bootstrap,
+            seed=self.seed,
+            random_draws=self.state_random_draws,
+        )
+        # Release temporary random-exit tables once control (d) is populated
+        self._state_tables["r1"].clear()
+        self._state_tables["normal"].clear()
+
+        summary = {
+            "study": "decision_53_okx_r1_r2_replication",
+            "window_utc": {
+                "event_start": self.event_start.isoformat(),
+                "event_end": self.event_end.isoformat(),
+                "split_mid": SPLIT_MID.isoformat(),
+                "downtime_start": DOWNTIME_START.isoformat(),
+                "downtime_end": DOWNTIME_END.isoformat(),
+            },
+            "parameters": {
+                "fee_round_trip": FEE_ROUND_TRIP,
+                "entry_delay_minutes": ENTRY_DELAY_MINS,
+                "dedupe_hours": 24,
+                "min_lookback_coverage": MIN_LOOKBACK_COVERAGE,
+                "bootstrap_samples": self.n_bootstrap,
+                "seed": self.seed,
+                "primary_funding_interval_hours": 8,
+                "sensitivity_funding_interval_hours": 4,
+            },
+            "funding_8h": primary,
+            "funding_4h": sens_4h,
+            "dynamic_state_54": state_summary,
+        }
+        trades_8h = [*self._v8_paired, *self._v8_bracket]
+        return summary, list(self._v8_events), trades_8h, state_trades
+
+
+def run_study_streaming(
+    symbols: Sequence[str],
+    load_symbol: Callable[[str], tuple[Sequence[Bar15], Sequence[MinuteRow]]],
+    *,
+    event_start: datetime = EVENT_START,
+    event_end: datetime = EVENT_END,
+    n_bootstrap: int = DEFAULT_BOOTSTRAP,
+    seed: int = DEFAULT_SEED,
+    min_acc_samples: int = MIN_ACC_SAMPLES_7D,
+    min_p30_bars: int = MIN_P30_BARS_20D,
+    min_dv24_mins: int = MIN_DV24_MINS,
+    min_dv7_windows: int = MIN_DV7_WINDOWS,
+    state_random_draws: int = STATE_RANDOM_DRAWS,
+) -> tuple[
+    dict[str, Any], list[SignalEvent], list[TradeRecord], list[StateTradeRecord]
+]:
+    """Stream symbols one at a time, releasing each symbol's frames immediately."""
+    acc = StudyAccumulator(
+        event_start=event_start,
+        event_end=event_end,
+        n_bootstrap=n_bootstrap,
+        seed=seed,
+        min_acc_samples=min_acc_samples,
+        min_p30_bars=min_p30_bars,
+        min_dv24_mins=min_dv24_mins,
+        min_dv7_windows=min_dv7_windows,
+        state_random_draws=state_random_draws,
+    )
+    for sym in sorted(symbols):
+        if sym in EXCLUDED_SYMBOLS:
+            acc.record_excluded_symbol()
+            continue
+        bars15, m1 = load_symbol(sym)
+        acc.add_symbol(sym, bars15, m1)
+        del bars15, m1
+    return acc.finalize()
+
+
 def run_study_full(
     bars15_by_symbol: Mapping[str, Sequence[Bar15]],
     m1_by_symbol: Mapping[str, Sequence[MinuteRow]],
@@ -2643,10 +3295,9 @@ def run_study_full(
     dict[str, Any], list[SignalEvent], list[TradeRecord], list[StateTradeRecord]
 ]:
     """Run Decision 53 (8h primary + 4h sens.) AND Decision 54 v2 state machine."""
-    primary, events_8h, trades_8h = run_variant_on_data(
-        bars15_by_symbol,
-        m1_by_symbol,
-        funding_interval_hours=8,
+    return run_study_streaming(
+        list(bars15_by_symbol),
+        lambda s: (bars15_by_symbol[s], m1_by_symbol.get(s, ())),
         event_start=event_start,
         event_end=event_end,
         n_bootstrap=n_bootstrap,
@@ -2655,55 +3306,8 @@ def run_study_full(
         min_p30_bars=min_p30_bars,
         min_dv24_mins=min_dv24_mins,
         min_dv7_windows=min_dv7_windows,
+        state_random_draws=state_random_draws,
     )
-    sens_4h, _, _ = run_variant_on_data(
-        bars15_by_symbol,
-        m1_by_symbol,
-        funding_interval_hours=4,
-        event_start=event_start,
-        event_end=event_end,
-        n_bootstrap=n_bootstrap,
-        seed=seed,
-        min_acc_samples=min_acc_samples,
-        min_p30_bars=min_p30_bars,
-        min_dv24_mins=min_dv24_mins,
-        min_dv7_windows=min_dv7_windows,
-    )
-    paired_8h = [t for t in trades_8h if t.model == "paired"]
-    bracket_8h = [t for t in trades_8h if t.model == "bracket"]
-    state_summary, state_trades = run_dynamic_state_study(
-        events_8h,
-        paired_8h,
-        bracket_8h,
-        m1_by_symbol,
-        n_bootstrap=n_bootstrap,
-        seed=seed,
-        random_draws=state_random_draws,
-    )
-    summary = {
-        "study": "decision_53_okx_r1_r2_replication",
-        "window_utc": {
-            "event_start": event_start.isoformat(),
-            "event_end": event_end.isoformat(),
-            "split_mid": SPLIT_MID.isoformat(),
-            "downtime_start": DOWNTIME_START.isoformat(),
-            "downtime_end": DOWNTIME_END.isoformat(),
-        },
-        "parameters": {
-            "fee_round_trip": FEE_ROUND_TRIP,
-            "entry_delay_minutes": ENTRY_DELAY_MINS,
-            "dedupe_hours": 24,
-            "min_lookback_coverage": MIN_LOOKBACK_COVERAGE,
-            "bootstrap_samples": n_bootstrap,
-            "seed": seed,
-            "primary_funding_interval_hours": 8,
-            "sensitivity_funding_interval_hours": 4,
-        },
-        "funding_8h": primary,
-        "funding_4h": sens_4h,
-        "dynamic_state_54": state_summary,
-    }
-    return summary, events_8h, trades_8h, state_trades
 
 
 def run_study_on_data(
@@ -3433,51 +4037,59 @@ def find_needed_m1_days(
     return sorted(cand_days)
 
 
-async def extract_or_load_data(
+def _load_symbol_from_cache(
+    cache_dir: Path,
+    symbol: str,
+    day_strs: Sequence[str],
+) -> tuple[list[Bar15], list[MinuteRow]] | None:
+    if not _bars15_cache_path(cache_dir, symbol).exists():
+        return None
+    sym_b15 = load_bars15_cache(cache_dir, symbol)
+    sym_m1: list[MinuteRow] = []
+    for d_str in day_strs:
+        if _m1_day_cache_path(cache_dir, symbol, d_str).exists():
+            sym_m1.extend(load_m1_day_cache(cache_dir, symbol, d_str))
+    sym_m1.sort(key=lambda r: r.time)
+    return sym_b15, sym_m1
+
+
+async def iter_symbol_data(
     out_dir: Path,
     *,
     offline: bool = False,
     chunk_sleep: float = DEFAULT_SLEEP,
     symbols_filter: Sequence[str] | None = None,
-) -> tuple[dict[str, list[Bar15]], dict[str, list[MinuteRow]]]:
-    """Load cached 15m + needed 1m frames or extract read-only per symbol/day."""
+) -> AsyncIterator[tuple[str, list[Bar15], list[MinuteRow]]]:
+    """Yield one symbol's (bars15, m1) at a time from cache or read-only DB.
+
+    Reuses existing cache files seamlessly (resuming partial runs) and avoids
+    retaining more than one symbol's 1m frame in memory.
+    """
     cache_dir = out_dir / "cache"
     sym_manifest = cache_dir / "symbols.json"
     m1_manifest = cache_dir / "m1_manifest.json"
-
-    def _load_all_from_cache(syms: Sequence[str], m1_days_map: Mapping[str, list[str]]):
-        b15_out: dict[str, list[Bar15]] = {}
-        m1_out: dict[str, list[MinuteRow]] = {}
-        for s in syms:
-            if not _bars15_cache_path(cache_dir, s).exists():
-                continue
-            b15_out[s] = load_bars15_cache(cache_dir, s)
-            sym_m1: list[MinuteRow] = []
-            for d_str in m1_days_map.get(s, ()):
-                if _m1_day_cache_path(cache_dir, s, d_str).exists():
-                    sym_m1.extend(load_m1_day_cache(cache_dir, s, d_str))
-            sym_m1.sort(key=lambda r: r.time)
-            m1_out[s] = sym_m1
-        return b15_out, m1_out
+    sym_filter_set = set(symbols_filter) if symbols_filter else None
 
     if sym_manifest.exists() and m1_manifest.exists():
         cached_syms: list[str] = json.loads(sym_manifest.read_text(encoding="utf-8"))
         m1_map: dict[str, list[str]] = json.loads(
             m1_manifest.read_text(encoding="utf-8")
         )
-        target = (
-            [s for s in cached_syms if s in set(symbols_filter)]
-            if symbols_filter
-            else cached_syms
+        target = sorted(
+            s for s in cached_syms if not sym_filter_set or s in sym_filter_set
         )
         if target and all(
-            _bars15_cache_path(cache_dir, s).exists()
-            and all(
-                _m1_day_cache_path(cache_dir, s, d).exists() for d in m1_map.get(s, ())
-            )
+            s in m1_map
+            and _bars15_cache_path(cache_dir, s).exists()
+            and all(_m1_day_cache_path(cache_dir, s, d).exists() for d in m1_map[s])
             for s in target
         ):
-            return _load_all_from_cache(target, m1_map)
+            for s in target:
+                loaded = _load_symbol_from_cache(cache_dir, s, m1_map[s])
+                if loaded is not None:
+                    yield s, loaded[0], loaded[1]
+                del loaded
+            return
 
     if offline:
         if not sym_manifest.exists():
@@ -3490,12 +4102,15 @@ async def extract_or_load_data(
             if m1_manifest.exists()
             else {}
         )
-        target = (
-            [s for s in cached_syms if s in set(symbols_filter)]
-            if symbols_filter
-            else cached_syms
+        target = sorted(
+            s for s in cached_syms if not sym_filter_set or s in sym_filter_set
         )
-        return _load_all_from_cache(target, m1_map)
+        for s in target:
+            loaded = _load_symbol_from_cache(cache_dir, s, m1_map.get(s, ()))
+            if loaded is not None:
+                yield s, loaded[0], loaded[1]
+            del loaded
+        return
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     conn = await asyncpg.connect(_resolve_dsn())
@@ -3512,31 +4127,30 @@ async def extract_or_load_data(
             sym = str(r["symbol"])
             if sym in EXCLUDED_SYMBOLS:
                 continue
-            if symbols_filter and sym not in set(symbols_filter):
+            if sym_filter_set and sym not in sym_filter_set:
                 continue
             symbols.append(sym)
             lo = max(BARS15_EARLIEST_UTC, _as_utc(r["first_hour"]).replace(hour=0))
             hi = min(OUTCOME_END_UTC, _as_utc(r["last_hour"]) + DAY)
             bounds_by_sym[sym] = (lo, hi)
 
+        symbols.sort()
         if not symbols_filter:
             sym_manifest.write_text(json.dumps(symbols, indent=2), encoding="utf-8")
 
-        bars15_out: dict[str, list[Bar15]] = {}
         m1_days_map: dict[str, list[str]] = (
             json.loads(m1_manifest.read_text(encoding="utf-8"))
             if m1_manifest.exists()
             else {}
         )
-        m1_out: dict[str, list[MinuteRow]] = {}
 
-        # Stage 1: per-symbol per-day 15m bar extraction
+        # Process ONE symbol end-to-end: extract/resume cache -> yield -> release
         for sym in symbols:
             if _bars15_cache_path(cache_dir, sym).exists():
-                bars15_out[sym] = load_bars15_cache(cache_dir, sym)
+                sym_b15 = load_bars15_cache(cache_dir, sym)
             else:
                 lo, hi = bounds_by_sym[sym]
-                sym_b15: list[Bar15] = []
+                sym_b15 = []
                 for c_start, c_end in _day_chunks(lo, hi):
                     rows = await conn.fetch(
                         EXTRACT_BARS15_CHUNK_SQL, sym, c_start, c_end
@@ -3546,12 +4160,9 @@ async def extract_or_load_data(
                     if chunk_sleep > 0:
                         await asyncio.sleep(chunk_sleep)
                 save_bars15_cache(cache_dir, sym, sym_b15)
-                bars15_out[sym] = sym_b15
 
-            # Stage 2: per-symbol per-day 1m extraction ONLY for needed candidate days
-            needed_days = find_needed_m1_days(bars15_out[sym])
+            needed_days = find_needed_m1_days(sym_b15)
             day_strs = [d.strftime("%Y%m%d") for d in needed_days]
-            m1_days_map[sym] = day_strs
             sym_m1: list[MinuteRow] = []
             for d, d_str in zip(needed_days, day_strs, strict=True):
                 if _m1_day_cache_path(cache_dir, sym, d_str).exists():
@@ -3566,11 +4177,33 @@ async def extract_or_load_data(
                     if chunk_sleep > 0:
                         await asyncio.sleep(chunk_sleep)
             sym_m1.sort(key=lambda r: r.time)
-            m1_out[sym] = sym_m1
+            m1_days_map[sym] = day_strs
+            m1_manifest.write_text(json.dumps(m1_days_map, indent=2), encoding="utf-8")
 
-        m1_manifest.write_text(json.dumps(m1_days_map, indent=2), encoding="utf-8")
+            yield sym, sym_b15, sym_m1
+            del sym_b15, sym_m1
     finally:
         await conn.close()
+
+
+async def extract_or_load_data(
+    out_dir: Path,
+    *,
+    offline: bool = False,
+    chunk_sleep: float = DEFAULT_SLEEP,
+    symbols_filter: Sequence[str] | None = None,
+) -> tuple[dict[str, list[Bar15]], dict[str, list[MinuteRow]]]:
+    """Load cached 15m + needed 1m frames into memory (small subsets / tests)."""
+    bars15_out: dict[str, list[Bar15]] = {}
+    m1_out: dict[str, list[MinuteRow]] = {}
+    async for sym, sym_b15, sym_m1 in iter_symbol_data(
+        out_dir,
+        offline=offline,
+        chunk_sleep=chunk_sleep,
+        symbols_filter=symbols_filter,
+    ):
+        bars15_out[sym] = sym_b15
+        m1_out[sym] = sym_m1
     return bars15_out, m1_out
 
 
@@ -3627,18 +4260,20 @@ async def run_cli(args: argparse.Namespace) -> dict[str, Any]:
         if args.symbols
         else None
     )
-    bars15_map, m1_map = await extract_or_load_data(
+    acc = StudyAccumulator(
+        n_bootstrap=int(args.bootstrap),
+        seed=int(args.seed),
+    )
+    async for sym, sym_b15, sym_m1 in iter_symbol_data(
         out_dir,
         offline=bool(args.offline),
         chunk_sleep=float(args.sleep),
         symbols_filter=sym_filter,
-    )
-    summary, events, trades, state_trades = run_study_full(
-        bars15_map,
-        m1_map,
-        n_bootstrap=int(args.bootstrap),
-        seed=int(args.seed),
-    )
+    ):
+        acc.add_symbol(sym, sym_b15, sym_m1)
+        del sym_b15, sym_m1
+        gc.collect()
+    summary, events, trades, state_trades = acc.finalize()
     (out_dir / "summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
