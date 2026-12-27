@@ -325,7 +325,7 @@ class Bar15:
     tb: datetime
     o: float | None
     h: float | None
-    l: float | None
+    low: float | None
     c: float | None
     vol_usd: float
     acc: float | None
@@ -2782,9 +2782,13 @@ def render_report_md(summary: Mapping[str, Any]) -> str:
 
     lines.append("# 决策 53：东京 R1 / R2 规则在 OKX 历史数据上的复现报告")
     lines.append("")
-    lines.append("## 1. 结论总览（主口径：8h 资金费周期，双边成本 0.30%，t+2m 开盘入场）")
     lines.append(
-        "- **重要前提**：OKX 与币安覆盖相同数周（2026-11-09 → 12-21 UTC）及相同市场行情，属于**部分复现（非独立样本）**。"
+        "## 1. 结论总览（主口径：8h 资金费周期，"
+        "双边成本 0.30%，t+2m 开盘入场）"
+    )
+    lines.append(
+        "- **重要前提**：OKX 与币安覆盖相同数周（2026-11-09 → 12-21 UTC）"
+        "及相同市场行情，属于**部分复现（非独立样本）**。"
     )
     r1p_fail = f"（失败项：{', '.join(s_all['r1_paired']['failed'])}）"
     r1b_fail = f"（失败项：{', '.join(s_all['r1_bracket']['failed'])}）"
@@ -2837,7 +2841,8 @@ def render_report_md(summary: Mapping[str, Any]) -> str:
                 r1 = blk["r1"]
                 nm = blk["normal_control"]
                 vs = blk["vs_same_day_normal"]
-                verd = "通过" if blk["passed"] else f"未通过({', '.join(blk['failed'])})"
+                fail_s = ", ".join(blk["failed"])
+                verd = "通过" if blk["passed"] else f"未通过({fail_s})"
                 lines.append(
                     f"| {SLICE_LABELS_ZH[sn]} | {r1['n']} ({r1['coins']}/{r1['days']}) "
                     f"| {_fmt_pct(r1['gross_mean'])} | {_fmt_pct(r1['carry_mean'])} "
@@ -2922,12 +2927,14 @@ def _render_dynamic_state_section_md(ds: Mapping[str, Any]) -> list[str]:
             f"- **样本功效说明**：R1 池 S3/S4 主动离场仅 {r1_p['s3_s4_exits_total']} 次"
             f"（上半段 {r1_p['s3_s4_exits_half1']} / 下半段 "
             f"{r1_p['s3_s4_exits_half2']}，低于 ≥15 且每半 ≥5 门槛），"
-            "**R1 样本不足（underpowered），自动切换以 normal (+3%/15m) 池作为主检验池**。"
+            "**R1 样本不足（underpowered），"
+            "自动切换以 normal (+3%/15m) 池作为主检验池**。"
         )
     else:
         lines.append(
             f"- **主检验池**：R1（S3/S4 主动离场 {r1_p['s3_s4_exits_total']} 次，"
-            f"上半段 {r1_p['s3_s4_exits_half1']} / 下半段 {r1_p['s3_s4_exits_half2']}）。"
+            f"上半段 {r1_p['s3_s4_exits_half1']} / "
+            f"下半段 {r1_p['s3_s4_exits_half2']}）。"
         )
     v_str = "**通过**" if ds["passed_overall"] else "未通过"
     fail_str = (
@@ -2983,7 +2990,10 @@ def _render_dynamic_state_section_md(ds: Mapping[str, Any]) -> list[str]:
             )
 
         lines.append("")
-        lines.append("配对差值 Δr = r_state − r_control（8h 含息 / 纯价格，95% 日聚类 CI）：")
+        lines.append(
+            "配对差值 Δr = r_state − r_control"
+            "（8h 含息 / 纯价格，95% 日聚类 CI）："
+        )
         lines.append("")
         lines.append(
             "| 切片 | 对照 | 对照8h均值 | Δr(8h) | 95% CI (8h) "
@@ -3015,9 +3025,11 @@ def _render_dynamic_state_section_md(ds: Mapping[str, Any]) -> list[str]:
         lines.append(
             f"- **离场后反事实节省（vs 安全止损 c，全样本）**："
             f"全部 S3/S4 n={sv_all['n']}，均值 {_fmt_pct(sv_all['mean_net_8h'])} "
-            f"{_fmt_ci(sv_all['ci95'])}（纯价格 {_fmt_pct(sv_all.get('mean_net_price'))}，"
+            f"{_fmt_ci(sv_all['ci95'])}（纯价格 "
+            f"{_fmt_pct(sv_all.get('mean_net_price'))}，"
             f"省钱占比 {_fmt_rate(sv_all.get('win_frac'))}，"
-            f"离场后至 c 退出价变化 {_fmt_pct(sv_all.get('post_exit_to_c_ret_mean'))}）；"
+            "离场后至 c 退出价变化 "
+            f"{_fmt_pct(sv_all.get('post_exit_to_c_ret_mean'))}）；"
             f"S3 n={sv_s3['n']} ({_fmt_pct(sv_s3['mean_net_8h'])})；"
             f"S4 n={sv_s4['n']} ({_fmt_pct(sv_s4['mean_net_8h'])})。"
         )
@@ -3252,7 +3264,7 @@ def bar15_from_mapping(raw: Mapping[str, Any]) -> Bar15:
         tb=_as_utc(raw["tb"]),
         o=_finite_pos(raw.get("o")),
         h=_finite_pos(raw.get("h")),
-        l=_finite_pos(raw.get("l")),
+        low=_finite_pos(raw.get("l")),
         c=_finite_pos(raw.get("c")),
         vol_usd=_finite_nonneg(raw.get("vol_usd")) or 0.0,
         acc=_finite_pos(raw.get("acc")),
@@ -3272,7 +3284,7 @@ def bar15_to_dict(b: Bar15) -> dict[str, Any]:
         "tb": b.tb.isoformat(),
         "o": b.o,
         "h": b.h,
-        "l": b.l,
+        "l": b.low,
         "c": b.c,
         "vol_usd": b.vol_usd,
         "acc": b.acc,
@@ -3394,7 +3406,7 @@ def find_needed_m1_days(
         # Lossless R1 necessary check: h(tb) / min(l(tb-15m), l(tb-30m)) - 1 >= 3%
         b_m1 = idx15.by_tb.get(b.tb - BAR15)
         b_m2 = idx15.by_tb.get(b.tb - 2 * BAR15)
-        lows = [x.l for x in (b_m1, b_m2) if x is not None and x.l is not None]
+        lows = [x.low for x in (b_m1, b_m2) if x is not None and x.low is not None]
         r1_possible = bool(lows and (b.h / min(lows) - 1.0) >= PUSH_THRESHOLD)
 
         # Lossless R2 necessary check: h(tb) / c(tb-7d) - 1 > 30%

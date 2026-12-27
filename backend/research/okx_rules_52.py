@@ -2198,7 +2198,10 @@ def render_report_md(summary: Mapping[str, Any]) -> str:
     )
     if passed_rules:
         passed_str = "、".join(f"{r}（共检验 {n_rules} 条规则）" for r in passed_rules)
-        lines.append(f"- **通过全部门槛（仅限进入前瞻模拟盘跟踪，禁止直接实盘）**：{passed_str}")
+        lines.append(
+            "- **通过全部门槛（仅限进入前瞻模拟盘跟踪，禁止直接实盘）**："
+            f"{passed_str}"
+        )
     else:
         lines.append(
             f"- **结论：{n_rules} 条预注册规则无一同时通过训练集与样本外全部门槛。**"
@@ -2235,7 +2238,8 @@ def render_report_md(summary: Mapping[str, Any]) -> str:
         v = verdicts[rule]
         tr_s = "通过" if v["passed_train"] else "未通过"
         ho_s = "通过" if v["passed_holdout"] else "未通过"
-        ov_s = f"**通过**（共检验 {n_rules} 条规则）" if v["passed_overall"] else "未通过"
+        pass_tag = f"**通过**（共检验 {n_rules} 条规则）"
+        ov_s = pass_tag if v["passed_overall"] else "未通过"
         tr_f = ", ".join(v["train_failed"]) if v["train_failed"] else "无"
         ho_f = ", ".join(v["holdout_failed"]) if v["holdout_failed"] else "无"
         lines.append(f"| {rule} | {tr_s} | {ho_s} | {ov_s} | 训：{tr_f}；外：{ho_f} |")

@@ -22,7 +22,7 @@ def _b15(
     *,
     c: float = 1.0,
     h: float | None = None,
-    l: float | None = None,
+    low: float | None = None,
     vol_usd: float = 20_000.0,
     acc: float = 1.0,
     fr: float = 0.0001,
@@ -38,7 +38,7 @@ def _b15(
         tb=tb,
         o=c,
         h=c if h is None else h,
-        l=c if l is None else l,
+        low=c if low is None else low,
         c=c,
         vol_usd=vol_usd,
         acc=acc,
@@ -59,7 +59,7 @@ def _m1(
     c: float = 1.0,
     o: float | None = None,
     h: float | None = None,
-    l: float | None = None,
+    low: float | None = None,
     oic: float = 1_000_000.0,
     oi_status: str = "VALID",
     acc: float = 1.0,
@@ -77,7 +77,7 @@ def _m1(
         time=ts,
         price_open=op,
         price_high=max(op, c) if h is None else h,
-        price_low=min(op, c) if l is None else l,
+        price_low=min(op, c) if low is None else low,
         price_close=c,
         oi_usd=oic * c,
         oi_status=oi_status,
@@ -275,8 +275,8 @@ def test_r2_conditions_paired_exits_bracket_and_funding_carry():
 
     # 4) Paired exit: 15% trailing stop beats 72h timeout
     m1_tr = dict(m1_px)
-    m1_tr[t0 + 20 * MINUTE] = _m1(t0 + 20 * MINUTE, c=1.40, h=1.40, l=1.35)
-    m1_tr[t0 + 25 * MINUTE] = _m1(t0 + 25 * MINUTE, c=1.18, h=1.22, l=1.18)
+    m1_tr[t0 + 20 * MINUTE] = _m1(t0 + 20 * MINUTE, c=1.40, h=1.40, low=1.35)
+    m1_tr[t0 + 25 * MINUTE] = _m1(t0 + 25 * MINUTE, c=1.18, h=1.22, low=1.18)
     tr_t15 = r12.simulate_r1_paired_trade(ev, m1_tr, r2_times=[], interval_hours=8)
     assert tr_t15 is not None
     assert tr_t15.exit_reason == "trail15"
@@ -290,12 +290,12 @@ def test_r2_conditions_paired_exits_bracket_and_funding_carry():
 
     # 6) Doc-75 bracket (+10% / -5% / 24h): TP10 hit vs SL5 hit (tie -> SL5)
     m1_br = dict(m1_px)
-    m1_br[t0 + 15 * MINUTE] = _m1(t0 + 15 * MINUTE, c=1.10, h=1.11, l=1.02)
+    m1_br[t0 + 15 * MINUTE] = _m1(t0 + 15 * MINUTE, c=1.10, h=1.11, low=1.02)
     tr_tp = r12.simulate_r1_bracket_trade(ev, m1_br, interval_hours=8)
     assert tr_tp is not None and tr_tp.exit_reason == "tp10"
     assert abs(tr_tp.gross_ret - 0.10) < 1e-9
 
-    m1_br[t0 + 15 * MINUTE] = _m1(t0 + 15 * MINUTE, c=0.96, h=1.12, l=0.94)
+    m1_br[t0 + 15 * MINUTE] = _m1(t0 + 15 * MINUTE, c=0.96, h=1.12, low=0.94)
     tr_sl = r12.simulate_r1_bracket_trade(ev, m1_br, interval_hours=8)
     assert tr_sl is not None and tr_sl.exit_reason == "sl5"
     assert abs(tr_sl.gross_ret - (-0.05)) < 1e-9
@@ -774,7 +774,7 @@ def test_dec54_t2m_fill_safety_stop_before_fill_and_s2_latch():
                 c=c,
                 o=op,
                 h=max(op, c),
-                l=min(op, lo),
+                low=min(op, lo),
                 oic=oic,
                 acc=acc,
                 fr=fr,
