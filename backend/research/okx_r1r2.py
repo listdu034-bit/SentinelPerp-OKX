@@ -3387,8 +3387,7 @@ def render_report_md(summary: Mapping[str, Any]) -> str:
     lines.append("# 决策 53：东京 R1 / R2 规则在 OKX 历史数据上的复现报告")
     lines.append("")
     lines.append(
-        "## 1. 结论总览（主口径：8h 资金费周期，"
-        "双边成本 0.30%，t+2m 开盘入场）"
+        "## 1. 结论总览（主口径：8h 资金费周期，双边成本 0.30%，t+2m 开盘入场）"
     )
     lines.append(
         "- **重要前提**：OKX 与币安覆盖相同数周（2026-11-09 → 12-21 UTC）"
@@ -3595,8 +3594,7 @@ def _render_dynamic_state_section_md(ds: Mapping[str, Any]) -> list[str]:
 
         lines.append("")
         lines.append(
-            "配对差值 Δr = r_state − r_control"
-            "（8h 含息 / 纯价格，95% 日聚类 CI）："
+            "配对差值 Δr = r_state − r_control（8h 含息 / 纯价格，95% 日聚类 CI）："
         )
         lines.append("")
         lines.append(

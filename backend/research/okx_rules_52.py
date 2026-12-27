@@ -2199,8 +2199,7 @@ def render_report_md(summary: Mapping[str, Any]) -> str:
     if passed_rules:
         passed_str = "、".join(f"{r}（共检验 {n_rules} 条规则）" for r in passed_rules)
         lines.append(
-            "- **通过全部门槛（仅限进入前瞻模拟盘跟踪，禁止直接实盘）**："
-            f"{passed_str}"
+            f"- **通过全部门槛（仅限进入前瞻模拟盘跟踪，禁止直接实盘）**：{passed_str}"
         )
     else:
         lines.append(
