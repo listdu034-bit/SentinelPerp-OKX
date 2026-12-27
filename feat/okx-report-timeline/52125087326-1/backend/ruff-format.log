@@ -1,0 +1,57 @@
+unformatted: File would be reformatted
+   --> backend/library/okx_atoms.py:915:20
+    |
+914 |         fr_now = _finite(raw.get("funding_rate"))
+    -         fr_valid = (
+    -             fr_stat == "VALID" and fr_now is not None and _src_ok(fr_time, end_t)
+    -         )
+915 +         fr_valid = fr_stat == "VALID" and fr_now is not None and _src_ok(fr_time, end_t)
+916 |         if fr_valid and fr_now is not None:
+    |
+
+unformatted: File would be reformatted
+    --> backend/library/okx_report_pack.py:634:14
+    |
+633 |     acc_time = _as_utc(acc_time_raw) if acc_time_raw is not None else None
+    -     acc_ok = (
+    -         str(raw.get("account_ls_status") or "") == "VALID"
+    -         and (acc_time is None or acc_time <= t_end)
+634 +     acc_ok = str(raw.get("account_ls_status") or "") == "VALID" and (
+635 +         acc_time is None or acc_time <= t_end
+636 |     )
+--------------------------------------------------------------------------------
+653 |     fr_time = _as_utc(fr_time_raw) if fr_time_raw is not None else None
+    -     fr_ok = (
+    -         str(raw.get("funding_status") or "") == "VALID"
+    -         and (fr_time is None or fr_time <= t_end)
+654 +     fr_ok = str(raw.get("funding_status") or "") == "VALID" and (
+655 +         fr_time is None or fr_time <= t_end
+656 |     )
+--------------------------------------------------------------------------------
+997 |     atom_list = (
+    -         list(atoms)
+    -         if atoms is not None
+    -         else list(compute_atoms(symbol, valid_raw))
+998 +         list(atoms) if atoms is not None else list(compute_atoms(symbol, valid_raw))
+999 |     )
+    |
+
+unformatted: File would be reformatted
+   --> tests/test_okx_atoms.py:216:10
+    |
+215 |     tpos_at_drop = [
+    -         a
+    -         for a in atoms
+    -         if a.name == "TPOS_DIVERGE_60M" and a.t == rows[k_drop]["time"]
+216 +         a for a in atoms if a.name == "TPOS_DIVERGE_60M" and a.t == rows[k_drop]["time"]
+217 |     ]
+    |
+
+unformatted: File would be reformatted
+   --> tests/test_okx_report_timeline.py:900:1
+    |
+899 |     assert other_in_rise == {name for _, name, _, _ in diverse}
+    -
+    |
+
+4 files would be reformatted, 329 files already formatted
