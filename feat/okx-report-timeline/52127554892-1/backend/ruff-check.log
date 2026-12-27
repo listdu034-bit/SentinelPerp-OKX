@@ -1,0 +1,12 @@
+E501 Line too long (89 > 88)
+   --> backend/library/okx_atoms.py:932:89
+    |
+930 |                 fr_diff60 is not None and fr_diff60 <= -0.0003
+931 |             )
+932 |             pos_hit = fr_now >= 0.0005 or (fr_diff60 is not None and fr_diff60 >= 0.0003)
+    |                                                                                         ^
+933 |             if neg_hit:
+934 |                 st_neg = max(
+    |
+
+Found 1 error.

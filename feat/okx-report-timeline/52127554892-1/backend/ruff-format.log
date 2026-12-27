@@ -1,0 +1,23 @@
+unformatted: File would be reformatted
+   --> backend/library/okx_atoms.py:932:44
+    |
+931 |             )
+    -             pos_hit = fr_now >= 0.0005 or (fr_diff60 is not None and fr_diff60 >= 0.0003)
+932 +             pos_hit = fr_now >= 0.0005 or (
+933 +                 fr_diff60 is not None and fr_diff60 >= 0.0003
+934 +             )
+935 |             if neg_hit:
+    |
+
+unformatted: File would be reformatted
+   --> tests/test_okx_atoms.py:216:10
+    |
+215 |     tpos_at_drop = [
+    -         a
+    -         for a in atoms
+    -         if a.name == "TPOS_DIVERGE_60M" and a.t == rows[k_drop]["time"]
+216 +         a for a in atoms if a.name == "TPOS_DIVERGE_60M" and a.t == rows[k_drop]["time"]
+217 |     ]
+    |
+
+2 files would be reformatted, 331 files already formatted
