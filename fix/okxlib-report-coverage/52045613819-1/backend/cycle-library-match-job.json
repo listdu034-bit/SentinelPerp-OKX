@@ -1,0 +1,12 @@
+{
+  "symbols": 80,
+  "cycles": 80,
+  "copy_statements": 84,
+  "open_profiles": 80,
+  "open_profile_seconds": 0.8741806630004021,
+  "match_seconds": 0.033980881999980284,
+  "seconds": 7.927476130000002,
+  "added_seconds": 0.9081615450003824,
+  "complete_reference_cycles": 172,
+  "minute_rows": 172800
+}
