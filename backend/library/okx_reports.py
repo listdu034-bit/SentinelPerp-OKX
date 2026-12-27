@@ -57,7 +57,7 @@ UTC = timezone.utc
 
 # Advisory lock for okxlib reports (next after okx_v3=420240 and okx_review=420241).
 LOCK = 420242
-REPORT_PROMPT_VERSION = "okx-cycle-report-v3"
+REPORT_PROMPT_VERSION = "okx-cycle-report-v4"
 DEFAULT_WRITER_MODEL = "gemini (advisor agy)"
 LEAD_AUDITOR_MODEL = "lead claude-opus-5-5"
 CLAIM_LEASE_DURATION = timedelta(minutes=30)
@@ -243,13 +243,16 @@ WRITER_SYSTEM_PROMPT = (
     "你是加密货币永续合约一线交易员兼复盘研究员，负责根据程序算好的 OKX 数据包写一份"
     "「谁推动了价格、谁在开平仓、谁被清」的简体中文周期复盘笔记。\n\n"
     "写法风格（像交易员复盘笔记，短、准、具体，绝不写空话套话）：\n"
-    "- one_liner：不超过 120 字，一句话说清起涨到见顶再到回落的主驱动与结果。\n"
+    "- one_liner：不超过 120 字，一句话说清起涨到见顶再到回落的主驱动与结果；"
+    "若存在 trade_partial（成交覆盖 < 80%）阶段，不得在 one_liner 引用爆仓占成交%、"
+    "delta 占比% 或成交倍数。\n"
     "- phases（最多 8 段，严格对应数据包逐段汇总）：每段填 label（如蓄势/起爆/拉升/"
     "见顶/下跌/震荡）和单个简洁字段 driver——每段 driver ≤ 160 字且 ≤ 2 句短句；"
     "平静/横盘震荡段 ≤ 1 句；周期结束点（cycle_end_bj）之后的阶段每段 ≤ 1 句；"
     "只说谁推动了价格（主动买卖 delta 及占比、oi_coin 开平仓、空爆/多爆占成交比、"
-    "盘口变薄/变厚与 OBI、资金费率/基差）；若数据不足以判断谁推动，直接写"
-    "「数据不足以判断」，平静横盘或数据不足段 evidence 可留空数组 []，勿凑数。\n"
+    "盘口变薄/变厚与 OBI、资金费率/基差）；若某阶段缺少数据或标有 trade_partial/"
+    "oi_partial（覆盖率 < 80%），直接如实写明该阶段数据缺失/覆盖不足，不要绕着"
+    "残缺数据强行推算，平静横盘或数据不足段 evidence 可留空数组 []，勿凑数。\n"
     "- anomalies：仅在某指标确属极端（如分位 >=85% 或 <=15%，且样本 >=10）时写；"
     "无极端偏离或样本不足直接返回空数组 []。\n"
     "- hypotheses：默认返回空数组 []，最多 1 条。凡涉及「现货/外部/跨所/其他交易所」"
@@ -306,7 +309,10 @@ WRITER_SYSTEM_PROMPT = (
     "绝不得在正文断定「现货主导」「现货推动」「现货拉盘」「现货砸盘」"
     "（只可在 hypotheses 中标注假设）。"
     "若周期内某小时最高价高于记录见顶价，须在正文说明。\n"
-    "12. 无成交/无爆仓/无盘口/无基差/无多空比的阶段不得引用对应数值。"
+    "12. 无成交/无爆仓/无盘口/无基差/无多空比的阶段不得引用对应数值；"
+    "标有 trade_partial（成交覆盖 < 80%）的阶段严禁引用爆仓占成交%、delta 占比% "
+    "或成交倍数，标有 oi_partial（持仓覆盖 < 80%）的阶段严禁引用持仓变化%；"
+    "数据缺口与采集停机时段须直接如实写明哪些阶段缺少数据，不得绕过缺口强行估算。"
     "若附带退回修正清单或领队意见，须逐条落实，但绝不得在报告任何字段"
     "（含 data_gaps_note）提及「上次复核」「上次审核」"
     "「复核发现」「上次退回」等改稿过程。\n\n"
@@ -385,6 +391,7 @@ _STRUCTURAL_RE = re.compile(
     r"|(?:7|14|30)\s*[日天]"
     r"|1\s*分钟"
     r"|0\.01%"
+    r"|80%"
     r"|\$?1,?000(?:\s*美元)?"
     r"|(?<=[比于到至为<>=])\s*1(?:\.0)?"
     r"(?=\s*(?:以下|以上|附近|下方|上方|左右|。|，|；|）|\)|$))",
@@ -416,6 +423,32 @@ _TACC_NUM_RE = re.compile(
     r"(?:大户账户人数多空比|大户账户比|top_account_ls)[^，。；;\n]{0,10}\d",
     re.IGNORECASE,
 )
+_COVERAGE_PCT_RE = re.compile(
+    r"(?:覆盖(?:率)?|完整度)[^，。；;\n]{0,8}?\d+(?:\.\d+)?\s*%"
+)
+_LIQ_VOL_PCT_RE = re.compile(
+    r"(?:爆仓|空爆|多爆|强平|sliq|lliq)"
+    r"[^，。；;\n]{0,18}?(?:占(?:成交|比)?|下限|[(（])"
+    r"[^，。；;\n]{0,12}?\d+(?:\.\d+)?\s*%",
+    re.IGNORECASE,
+)
+_DELTA_VOL_PCT_RE = re.compile(
+    r"(?:主动净买|主动净卖|净买|净卖|主动买卖|delta(?:_vol_pct)?)"
+    r"[^，。；;\n]{0,18}?[+-]?\d+(?:\.\d+)?\s*%",
+    re.IGNORECASE,
+)
+_VOL_MULT_RE = re.compile(
+    r"(?:(?:成交(?:额|量)?|放量|缩量)[^，。；;\n]{0,14}?\d+(?:\.\d+)?\s*(?:x|倍)"
+    r"|(?:vol_vs_pre_x|vs_pre)[^，。；;\n]{0,8}?\d+(?:\.\d+)?\s*(?:x|倍)?)",
+    re.IGNORECASE,
+)
+_OI_CHG_PCT_RE = re.compile(
+    r"(?:持仓(?:量|\(币\))?|oi_coin)[^，。；;\n]{0,14}?[+-]?\d+(?:\.\d+)?\s*%",
+    re.IGNORECASE,
+)
+_PARTIAL_TRADE_EVIDENCE_FIELDS: frozenset[str] = frozenset(
+    {"short_liq_vol_pct", "long_liq_vol_pct", "delta_vol_pct", "vol_vs_pre_x"}
+)
 _CLAUSE_SPLIT_RE = re.compile(r"[，。；;、\n]+")
 
 
@@ -433,6 +466,35 @@ def _has_metric_number_claim(
         if any(neg in part for neg in neg_markers):
             continue
         if pattern.search(part):
+            return True
+    return False
+
+
+def _find_trade_ratio_violations(text: str) -> list[str]:
+    """Return forbidden volume-ratio kinds cited in text (ignoring coverage %)."""
+    cleaned = _COVERAGE_PCT_RE.sub(" ", _TIMESTAMP_RE.sub(" ", text))
+    hits: list[str] = []
+    checks = (
+        (_LIQ_VOL_PCT_RE, "爆仓占成交%"),
+        (_DELTA_VOL_PCT_RE, "delta 占比%"),
+        (_VOL_MULT_RE, "成交倍数"),
+    )
+    for clause in _CLAUSE_SPLIT_RE.split(cleaned):
+        if any(m in clause for m in ("置空", "不计算", "无法计算", "不可用")):
+            continue
+        for pat, label in checks:
+            if label not in hits and pat.search(clause):
+                hits.append(label)
+    return hits
+
+
+def _has_oi_chg_pct_claim(text: str) -> bool:
+    """Return True if text cites an oi_coin % change (ignoring coverage %)."""
+    cleaned = _COVERAGE_PCT_RE.sub(" ", _TIMESTAMP_RE.sub(" ", text))
+    for clause in _CLAUSE_SPLIT_RE.split(cleaned):
+        if any(m in clause for m in ("置空", "不计算", "无法计算", "无持仓", "缺持仓")):
+            continue
+        if _OI_CHG_PCT_RE.search(clause):
             return True
     return False
 
@@ -1103,6 +1165,39 @@ def lint_report(
                         ),
                     }
                 )
+            for ev_idx, ev in enumerate(p_rep.get("evidence") or ()):
+                if not isinstance(ev, Mapping):
+                    continue
+                ev_ref = str(ev.get("ref") or "")
+                field_tail = ev_ref.rsplit(".", 1)[-1]
+                if p_pack.get("trade_partial") and (
+                    field_tail in _PARTIAL_TRADE_EVIDENCE_FIELDS
+                ):
+                    faults.append(
+                        {
+                            "category": "missing_metric_claim",
+                            "location": f"{p_pack['id']}.evidence[{ev_idx}]",
+                            "detail": (
+                                "该阶段 trade_partial=True"
+                                f"（成交覆盖 {p_pack.get('trade_coverage_pct')}%"
+                                " < 80%），"
+                                f"禁止在 evidence 引用 {field_tail}"
+                            ),
+                        }
+                    )
+                if p_pack.get("oi_partial") and ev_ref.endswith("oi_coin.chg_pct"):
+                    faults.append(
+                        {
+                            "category": "missing_metric_claim",
+                            "location": f"{p_pack['id']}.evidence[{ev_idx}]",
+                            "detail": (
+                                "该阶段 oi_partial=True"
+                                f"（持仓覆盖 {p_pack.get('oi_coverage_pct')}%"
+                                " < 80%），"
+                                "禁止在 evidence 引用 oi_coin.chg_pct"
+                            ),
+                        }
+                    )
 
     tags = report.get("tags")
     if not isinstance(tags, Mapping):
@@ -1334,6 +1429,36 @@ def lint_report(
                 "detail": "数据包标记 hourly_only，但 data_gaps_note 未披露仅小时线",
             }
         )
+    gaps_meta = pack.get("data_gaps") or {}
+    if (
+        "collector_downtime_1112_1114" in dq
+        or gaps_meta.get("collector_downtime_overlap")
+    ) and not any(tok in gaps_note for tok in ("停机", "11-12")):
+        faults.append(
+            {
+                "category": "other",
+                "location": "data_gaps_note",
+                "detail": (
+                    "周期窗口重叠 11-12 17:35 至 11-14 11:35（北京时间）采集停机，"
+                    "但 data_gaps_note 未披露"
+                ),
+            }
+        )
+    if (
+        any(p.get("trade_partial") and _phase_has_trade(p) for p in pack_phases)
+        and not has_trade_gap
+        and not any(
+            tok in gaps_note
+            for tok in ("成交", "主动买卖", "覆盖", "缺口", "缺失", "停机")
+        )
+    ):
+        faults.append(
+            {
+                "category": "other",
+                "location": "data_gaps_note",
+                "detail": "数据包存在成交低覆盖阶段（<80%），但 data_gaps_note 未披露",
+            }
+        )
 
     text_entries = _collect_text_entries(report)
     all_meta_entries = [*text_entries, ("data_gaps_note", gaps_note)]
@@ -1351,6 +1476,31 @@ def lint_report(
     pack_nums = _collect_pack_numbers(pack)
     pack_by_id = {str(p["id"]): p for p in pack_phases}
     gaps = pack.get("data_gaps") or {}
+    agg_map = pack.get("aggregates") or {}
+    s2t_agg = agg_map.get("start_to_top") or {}
+    t2e_agg = agg_map.get("top_to_end") or {}
+    win_meta = pack.get("window") or {}
+    c_start_bj = str(win_meta.get("cycle_start_bj") or "")
+    c_end_bj = str(win_meta.get("cycle_end_bj") or "")
+    cycle_phases = [
+        p
+        for p in pack_phases
+        if (not c_start_bj or str(p.get("end_bj") or "") >= c_start_bj)
+        and (not c_end_bj or str(p.get("start_bj") or "") <= c_end_bj)
+    ] or list(pack_phases)
+    partial_trade_cycle = bool(
+        s2t_agg.get("trade_partial")
+        or t2e_agg.get("trade_partial")
+        or any(bool(p.get("trade_partial")) for p in cycle_phases)
+    )
+    partial_oi_cycle = bool(
+        s2t_agg.get("oi_partial")
+        or t2e_agg.get("oi_partial")
+        or any(bool(p.get("oi_partial")) for p in cycle_phases)
+    )
+    partial_trade_ids = [
+        str(p["id"]) for p in pack_phases if bool(p.get("trade_partial"))
+    ]
     book_phases = [p for p in pack_phases if _phase_has_book(p)]
     all_book_low_base = bool(book_phases) and all(
         bool(p.get("book_low_base")) for p in book_phases
@@ -1430,6 +1580,71 @@ def lint_report(
                         ),
                     }
                 )
+            if p_pack is not None and p_pack.get("trade_partial"):
+                ratio_hits = _find_trade_ratio_violations(txt)
+                if ratio_hits:
+                    cov = p_pack.get("trade_coverage_pct")
+                    faults.append(
+                        {
+                            "category": "missing_metric_claim",
+                            "location": loc,
+                            "detail": (
+                                f"该阶段 trade_partial=True（成交覆盖 {cov}% < 80%），"
+                                f"禁止引用 {'/'.join(ratio_hits)}"
+                            ),
+                        }
+                    )
+            if (
+                p_pack is not None
+                and p_pack.get("oi_partial")
+                and _has_oi_chg_pct_claim(txt)
+            ):
+                ocov = p_pack.get("oi_coverage_pct")
+                faults.append(
+                    {
+                        "category": "missing_metric_claim",
+                        "location": loc,
+                        "detail": (
+                            f"该阶段 oi_partial=True（持仓覆盖 {ocov}% < 80%），"
+                            "禁止引用持仓变化%"
+                        ),
+                    }
+                )
+            if loc == "one_liner":
+                ol_hits = _find_trade_ratio_violations(txt)
+                refs_partial_phase = any(
+                    re.search(rf"\b{re.escape(pid)}\b", txt)
+                    for pid in partial_trade_ids
+                )
+                pre_phase_partial = bool(
+                    pack_phases
+                    and pack_phases[0].get("trade_partial")
+                    and "成交倍数" in ol_hits
+                )
+                if ol_hits and (
+                    partial_trade_cycle or refs_partial_phase or pre_phase_partial
+                ):
+                    faults.append(
+                        {
+                            "category": "missing_metric_claim",
+                            "location": "one_liner",
+                            "detail": (
+                                "周期包含成交低覆盖阶段（trade_partial），"
+                                f"one_liner 禁止引用 {'/'.join(ol_hits)}"
+                            ),
+                        }
+                    )
+                if partial_oi_cycle and _has_oi_chg_pct_claim(txt):
+                    faults.append(
+                        {
+                            "category": "missing_metric_claim",
+                            "location": "one_liner",
+                            "detail": (
+                                "周期包含持仓低覆盖阶段（oi_partial），"
+                                "one_liner 禁止引用持仓变化%"
+                            ),
+                        }
+                    )
             if not loc_has_liq and _has_metric_number_claim(
                 txt, _LIQ_NUM_RE, ("无爆仓", "缺爆仓", "无强平")
             ):

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -271,8 +271,11 @@ def _valid_report_for_pack(pack: dict[str, Any]) -> dict[str, Any]:
         gap_bits.append("缺少大户账户人数多空比（top_account_ls）")
     if "hourly_only" in dq:
         gap_bits.append("仅小时线数据（无 1 分钟特征）")
-
     gaps = pack.get("data_gaps") or {}
+    if gaps.get("collector_downtime_overlap") or "collector_downtime_1112_1114" in dq:
+        gap_bits.append("11-12 17:35 至 11-14 11:35（北京时间）采集停机，期间数据缺失")
+    if any(p.get("trade_partial") and p.get("has_trade") for p in pack["phases"]):
+        gap_bits.append("部分阶段成交覆盖率低于80%")
     rise_tags = (
         ["active_chase_buy"]
         if (s2t.get("has_trade") and (s2t.get("delta_sum_m") or 0) > 0)
@@ -770,8 +773,8 @@ def test_review_fixes_p1_2_p1_3_p1_6_and_nits_2_3_4_6():
 
 
 def test_trial_audit_hard_gates_crowd_hypotheses_and_length():
-    """Verify v3 hard lint gates: crowd direction, hypotheses, and length."""
-    assert rep_mod.REPORT_PROMPT_VERSION == "okx-cycle-report-v3"
+    """Verify v3/v4 hard lint gates: crowd direction, hypotheses, and length."""
+    assert rep_mod.REPORT_PROMPT_VERSION == "okx-cycle-report-v4"
     assert "no_clear_crowd_signal" in rep_mod.CROWD_PATTERN_TAGS
     assert rep_mod.TAG_LABELS_ZH["no_clear_crowd_signal"] == "人群无明显信号"
     schema = rep_mod.REPORT_WRITER_JSON_SCHEMA["properties"]
@@ -924,6 +927,258 @@ def test_trial_audit_hard_gates_crowd_hypotheses_and_length():
     )
 
 
+def test_coverage_pairing_partial_suppression_downtime_and_lint():
+    """Verify per-phase coverage, paired ratios, <80% suppression, downtime & lint."""
+    assert pack_mod.PACK_VERSION == 4
+    assert rep_mod.REPORT_PROMPT_VERSION == "okx-cycle-report-v4"
+    assert "trade_partial" in rep_mod.WRITER_SYSTEM_PROMPT
+    assert "oi_partial" in rep_mod.WRITER_SYSTEM_PROMPT
+
+    # 1) BARD-like collector downtime (11-12 07:00 -> 11-13 15:00 UTC)
+    t_bard = datetime(2026, 11, 12, 7, 0, tzinfo=UTC)
+    bard_rows: list[dict[str, Any]] = []
+    # Pre-start 4h (full coverage)
+    for h in range(-4, 0):
+        bard_rows.append(
+            _make_raw_row(
+                t_bard + h * HOUR,
+                close=1.0,
+                trade_minutes=60,
+                volume_usd=2_000_000.0,
+                delta_usd=0.0,
+                oi_coin=10_000_000.0,
+                short_liq_usd=1_000.0,
+                long_liq_usd=1_000.0,
+            )
+        )
+    # Rise 33h (11-12 07:00..11-13 15:00 UTC): 154 valid trade min total
+    # (60 + 60 + 34 in first 3h -> 0.48M vol), short_liq summed across all 33h = 68k
+    for h in range(33):
+        px = 1.0 + (h + 1) * (1.0 / 33.0)
+        if h < 2:
+            tm, vol, dl = 60, 180_000.0, 40_000.0
+        elif h == 2:
+            tm, vol, dl = 34, 120_000.0, 20_000.0
+        else:
+            tm, vol, dl = 0, None, None
+        bard_rows.append(
+            _make_raw_row(
+                t_bard + h * HOUR,
+                close=px,
+                trade_minutes=tm,
+                volume_usd=vol,
+                delta_usd=dl,
+                oi_coin=10_000_000.0 + h * 100_000.0,
+                short_liq_usd=68_000.0 / 33.0,
+                long_liq_usd=3_300.0 / 33.0,
+                liq_minutes=60,
+            )
+        )
+    # Fall 12h after downtime ends (11-14 04:00..15:00 UTC, full coverage)
+    t_fall = datetime(2026, 11, 14, 4, 0, tzinfo=UTC)
+    for h in range(12):
+        px = 2.0 - (h + 1) * (0.9 / 12.0)
+        bard_rows.append(
+            _make_raw_row(
+                t_fall + h * HOUR,
+                close=px,
+                trade_minutes=60,
+                volume_usd=5_000_000.0,
+                delta_usd=-800_000.0,
+                oi_coin=13_000_000.0 - h * 200_000.0,
+                long_liq_usd=50_000.0,
+                short_liq_usd=1_000.0,
+            )
+        )
+    bard_cycle = {
+        "id": 32,
+        "symbol": "BARD-USDT-SWAP",
+        "status": "complete",
+        "start_at": t_bard,
+        "start_price": 1.0,
+        "trigger_at": t_bard + 4 * HOUR,
+        "extreme_at": t_bard + 32 * HOUR,
+        "extreme_price": 2.0,
+        "top_at": t_bard + 32 * HOUR,
+        "top_price": 2.0,
+        "low_at": t_fall + 11 * HOUR,
+        "low_price": 1.1,
+        "end_at": t_fall + 11 * HOUR,
+        "end_reason": "round_trip",
+        "rise_pct": 100.0,
+        "fall_pct": 45.0,
+    }
+    bard_pack = pack_mod.build_okx_report_pack_from_rows(
+        bard_cycle, bard_rows, has_1m=True, now=t_fall + 16 * HOUR
+    )
+    rise_ph = next(p for p in bard_pack["phases"] if p["trade_partial"])
+    assert rise_ph["trade_coverage_pct"] < 80.0
+    assert rise_ph["trade_partial"] is True
+    assert rise_ph["short_liq_vol_pct"] is None
+    assert rise_ph["long_liq_vol_pct"] is None
+    assert rise_ph["delta_vol_pct"] is None
+    assert rise_ph["vol_vs_pre_x"] is None
+
+    s2t_b = bard_pack["aggregates"]["start_to_top"]
+    assert s2t_b["trade_partial"] is True
+    assert s2t_b["trade_coverage_pct"] < 80.0
+    assert s2t_b["short_liq_vol_pct"] is None
+    assert s2t_b["long_liq_vol_pct"] is None
+    assert s2t_b["delta_vol_pct"] is None
+
+    gaps_b = bard_pack["data_gaps"]
+    assert gaps_b["collector_downtime_overlap"] is True
+    assert gaps_b["collector_downtime_note"] == pack_mod.OKX_DOWNTIME_NOTE_BJ
+    assert any(e["id"] == rise_ph["id"] for e in gaps_b["low_coverage_phases"])
+    prompt_b = pack_mod.format_pack_for_prompt(bard_pack)
+    assert pack_mod.OKX_DOWNTIME_NOTE_BJ in prompt_b
+    assert "低覆盖阶段（<80%）" in prompt_b
+    assert "14.07%" not in prompt_b
+
+    # Lint on BARD pack: plain missing-data wording (including coverage %) passes
+    rep_b = _valid_report_for_pack(bard_pack)
+    rise_idx = next(
+        i for i, p in enumerate(bard_pack["phases"]) if p["id"] == rise_ph["id"]
+    )
+    rep_b["phases"][rise_idx]["driver"] = (
+        f"本段成交覆盖率仅 {rise_ph['trade_coverage_pct']}%，数据缺失无法判断驱动。"
+    )
+    rep_b["phases"][rise_idx]["evidence"] = []
+    assert rep_mod.lint_report(bard_pack, rep_b) == []
+
+    # Citing liq/vol %, delta %, or vol multiple in trade_partial phase fails lint
+    for bad_txt in (
+        "空爆下限 14.07%，推动拉升。",
+        "主动净买占成交 +20.0%。",
+        "成交放量 5.0 倍。",
+    ):
+        bad_p = json.loads(json.dumps(rep_b))
+        bad_p["phases"][rise_idx]["driver"] = bad_txt
+        assert any(
+            f["category"] == "missing_metric_claim"
+            and f["location"] == f"{rise_ph['id']}.driver"
+            for f in rep_mod.lint_report(bard_pack, bad_p)
+        ), f"expected trade_partial violation for: {bad_txt}"
+
+    # Citing suppressed ratio in evidence[].ref fails lint
+    bad_ev = json.loads(json.dumps(rep_b))
+    bad_ev["phases"][rise_idx]["evidence"] = [
+        {"ref": f"{rise_ph['id']}.short_liq_vol_pct", "value": "14.07%"}
+    ]
+    assert any(
+        f["category"] == "missing_metric_claim"
+        and f["location"] == f"{rise_ph['id']}.evidence[0]"
+        for f in rep_mod.lint_report(bard_pack, bad_ev)
+    )
+
+    # one_liner must not cite ratios from partial phases
+    for bad_ol in (
+        "价格从 1.0 涨至 2.0，空爆占成交 14.07% 后回落至 1.1。",
+        "价格从 1.0 涨至 2.0，主动净买占成交 +20% 后回落至 1.1。",
+        "价格从 1.0 涨至 2.0，成交放量 3.0x 后回落至 1.1。",
+    ):
+        bad_o = json.loads(json.dumps(rep_b))
+        bad_o["one_liner"] = bad_ol
+        assert any(
+            f["category"] == "missing_metric_claim" and f["location"] == "one_liner"
+            for f in rep_mod.lint_report(bard_pack, bad_o)
+        ), f"expected one_liner violation for: {bad_ol}"
+
+    # Omitting downtime disclosure in data_gaps_note fails lint
+    bad_note = json.loads(json.dumps(rep_b))
+    bad_note["data_gaps_note"] = "无现货数据，部分时段缺成交，12-06前爆仓强下限。"
+    assert any(
+        f["location"] == "data_gaps_note" and "停机" in f["detail"]
+        for f in rep_mod.lint_report(bard_pack, bad_note)
+    )
+
+    # 2) Paired numerator/denominator when trade_coverage_pct >= 80%
+    # 2a) Minute-level paired columns: 54/60 min = 90% coverage
+    t_pair = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
+    rows_p, cyc_p = _build_rich_rows_and_cycle(t_pair)
+    for r in rows_p:
+        if t_pair <= r["hour"] <= t_pair + 5 * HOUR:
+            r["trade_minutes"] = 54
+            r["volume_usd"] = 10_000_000.0
+            r["short_liq_usd"] = 500_000.0
+            r["liq_paired_short_liq_usd"] = 200_000.0
+            r["liq_paired_long_liq_usd"] = 10_000.0
+            r["liq_paired_volume_usd"] = 10_000_000.0
+    pack_p = pack_mod.build_okx_report_pack_from_rows(
+        cyc_p, rows_p, has_1m=True, now=t_pair + 24 * HOUR
+    )
+    p2_pair = pack_p["phases"][1]
+    assert p2_pair["trade_coverage_pct"] == 90.0
+    assert p2_pair["trade_partial"] is False
+    # 200k / 10M = 2.0%, NOT 500k / 10M = 5.0%
+    assert p2_pair["short_liq_vol_pct"] == 2.0
+    assert pack_p["aggregates"]["start_to_top"]["short_liq_vol_pct"] == 2.0
+
+    # 2b) Hour-level pairing (fallback rows): 5/6h valid = 83.3% >= 80%
+    rows_hp, cyc_hp = _build_rich_rows_and_cycle(t_pair)
+    for r in rows_hp:
+        if t_pair <= r["hour"] <= t_pair + 5 * HOUR:
+            if r["hour"] == t_pair + 2 * HOUR:
+                r["trade_minutes"] = 0
+                r["volume_usd"] = None
+                r["delta_usd"] = None
+                r["short_liq_usd"] = 1_000_000.0
+            else:
+                r["trade_minutes"] = 60
+                r["volume_usd"] = 10_000_000.0
+                r["short_liq_usd"] = 100_000.0
+    pack_hp = pack_mod.build_okx_report_pack_from_rows(
+        cyc_hp, rows_hp, has_1m=False, now=t_pair + 24 * HOUR
+    )
+    p3_hp = next(p for p in pack_hp["phases"] if p["trade_coverage_pct"] < 100.0)
+    assert p3_hp["trade_coverage_pct"] == 80.0
+    assert p3_hp["trade_partial"] is False
+    # Paired over the valid trade hours only: 100k/10M = 1.0% (NOT inflated by missing)
+    assert p3_hp["short_liq_vol_pct"] == 1.0
+    assert pack_hp["aggregates"]["start_to_top"]["trade_coverage_pct"] == 83.3
+    assert pack_hp["aggregates"]["start_to_top"]["short_liq_vol_pct"] == 1.0
+
+    # 3) oi_partial (<80% OI coverage) & book_coverage_pct + oi lint gate
+    rows_oi, cyc_oi = _build_rich_rows_and_cycle(t_pair)
+    for r in rows_oi:
+        if t_pair <= r["hour"] <= t_pair + 5 * HOUR:
+            r["oi_minutes"] = 30
+            r["book_minutes"] = 40
+    pack_oi = pack_mod.build_okx_report_pack_from_rows(
+        cyc_oi, rows_oi, has_1m=True, now=t_pair + 24 * HOUR
+    )
+    p2_oi = pack_oi["phases"][1]
+    assert p2_oi["oi_coverage_pct"] == 50.0
+    assert p2_oi["oi_partial"] is True
+    assert p2_oi["oi_coin"]["chg_pct"] is None
+    assert p2_oi["book_coverage_pct"] == 66.7
+    assert any(e["id"] == "P2" for e in pack_oi["data_gaps"]["low_coverage_phases"])
+    rep_oi = _valid_report_for_pack(pack_oi)
+    rep_oi["phases"][1]["driver"] = "持仓(币)大幅上升 +20.0%。"
+    assert any(
+        f["category"] == "missing_metric_claim" and f["location"] == "P2.driver"
+        for f in rep_mod.lint_report(pack_oi, rep_oi)
+    )
+
+    # 4) Downtime overlap via pre_start and post-end windows (and non-overlap)
+    t_after = datetime(2026, 11, 14, 6, 0, tzinfo=UTC)
+    rows_pre_ov, cyc_pre_ov = _build_rich_rows_and_cycle(t_after)
+    pack_pre_ov = pack_mod.build_okx_report_pack_from_rows(
+        cyc_pre_ov, rows_pre_ov, has_1m=True, now=t_after + 24 * HOUR
+    )
+    assert pack_pre_ov["data_gaps"]["collector_downtime_overlap"] is True
+
+    t_before = datetime(2026, 11, 11, 16, 0, tzinfo=UTC)
+    rows_post_ov, cyc_post_ov = _build_rich_rows_and_cycle(t_before)
+    pack_post_ov = pack_mod.build_okx_report_pack_from_rows(
+        cyc_post_ov, rows_post_ov, has_1m=True, now=t_before + 24 * HOUR
+    )
+    assert pack_post_ov["data_gaps"]["collector_downtime_overlap"] is True
+
+    assert pack_p["data_gaps"]["collector_downtime_overlap"] is False
+    assert pack_p["data_gaps"]["collector_downtime_note"] is None
+
+
 # ---------------------------------------------------------------------------
 # Real-DB integration tests (requires TEST_M2_DATABASE_URL)
 # ---------------------------------------------------------------------------
@@ -984,6 +1239,58 @@ async def _insert_feature_rows(
             for r in rows
         ],
     )
+    rows_1m_params: list[tuple[Any, ...]] = []
+    for r in rows:
+        n_mins = max(1, int(r.get("minutes") or 60))
+        t_mins = max(0, int(r["trade_minutes"]))
+        l_mins = max(0, int(r["liq_minutes"]))
+        vol_pm = (
+            (r["volume_usd"] / t_mins)
+            if (t_mins > 0 and r["volume_usd"] is not None)
+            else None
+        )
+        del_pm = (
+            (r["delta_usd"] / t_mins)
+            if (t_mins > 0 and r["delta_usd"] is not None)
+            else None
+        )
+        lliq_pm = ((r["long_liq_usd"] or 0.0) / l_mins) if l_mins > 0 else 0.0
+        sliq_pm = ((r["short_liq_usd"] or 0.0) / l_mins) if l_mins > 0 else 0.0
+        oic_usd = (r["oi_coin"] * r["close"]) if r["oi_coin"] is not None else None
+        for m in range(n_mins):
+            t_ok = m < t_mins
+            l_ok = m < l_mins
+            v_m = vol_pm if t_ok else None
+            d_m = del_pm if t_ok else None
+            rows_1m_params.append(
+                (
+                    r["hour"] + timedelta(minutes=m),
+                    symbol,
+                    r["open"],
+                    r["high"],
+                    r["low"],
+                    r["close"],
+                    v_m,
+                    max(0.0, ((v_m or 0.0) + (d_m or 0.0)) / 2.0) if t_ok else None,
+                    max(0.0, ((v_m or 0.0) - (d_m or 0.0)) / 2.0) if t_ok else None,
+                    d_m,
+                    r["avg_trade_size_usd"] if t_ok else None,
+                    oic_usd,
+                    r["funding_rate"],
+                    r["bid_depth_10bps_usd"],
+                    r["ask_depth_10bps_usd"],
+                    r["obi_10bps"],
+                    lliq_pm if l_ok else 0.0,
+                    sliq_pm if l_ok else 0.0,
+                    r["account_ls"],
+                    r["top_account_ls"],
+                    None if seed_tpos_hourly_only else r["top_position_ls"],
+                    r["basis_bps"],
+                    "VALID" if t_ok else "NOT_COLLECTED",
+                    "OBSERVED" if l_ok else "NOT_COLLECTED",
+                    "NOT_COLLECTED" if seed_tpos_hourly_only else "VALID",
+                )
+            )
     await conn.executemany(
         """
         INSERT INTO public.market_features_1m (
@@ -1008,40 +1315,13 @@ async def _insert_feature_rows(
             $17, $18,
             $19, $20, $21,
             $22,
-            'VALID', 'VALID', 'VALID', 'VALID',
-            'VALID', 'OBSERVED', 'VALID',
-            'VALID', $23, 'VALID',
+            $23, 'VALID', 'VALID', 'VALID',
+            'VALID', $24, 'VALID',
+            'VALID', $25, 'VALID',
             1.0, 1.0, 0, 0, TRUE
         )
         """,
-        [
-            (
-                r["hour"],
-                symbol,
-                r["open"],
-                r["high"],
-                r["low"],
-                r["close"],
-                r["volume_usd"],
-                max(0.0, ((r["volume_usd"] or 0.0) + (r["delta_usd"] or 0.0)) / 2.0),
-                max(0.0, ((r["volume_usd"] or 0.0) - (r["delta_usd"] or 0.0)) / 2.0),
-                r["delta_usd"],
-                r["avg_trade_size_usd"],
-                (r["oi_coin"] * r["close"]) if r["oi_coin"] is not None else None,
-                r["funding_rate"],
-                r["bid_depth_10bps_usd"],
-                r["ask_depth_10bps_usd"],
-                r["obi_10bps"],
-                r["long_liq_usd"] or 0.0,
-                r["short_liq_usd"] or 0.0,
-                r["account_ls"],
-                r["top_account_ls"],
-                None if seed_tpos_hourly_only else r["top_position_ls"],
-                r["basis_bps"],
-                "NOT_COLLECTED" if seed_tpos_hourly_only else "VALID",
-            )
-            for r in rows
-        ],
+        rows_1m_params,
     )
 
 

@@ -49,9 +49,13 @@ OKX_LIQ_LATE_CUTOFF = LIQ_LATE_FIX_UTC
 OKX_BOOK_START = datetime(2026, 11, 8, 12, 33, tzinfo=UTC)
 OKX_TOP_POS_LS_1M_START = datetime(2026, 12, 13, 3, 1, tzinfo=UTC)
 OKX_TOP_POS_LS_START = OKX_TOP_POS_LS_1M_START
+OKX_DOWNTIME_START_UTC = datetime(2026, 11, 12, 9, 35, tzinfo=UTC)
+OKX_DOWNTIME_END_UTC = datetime(2026, 11, 14, 3, 36, tzinfo=UTC)
+OKX_DOWNTIME_NOTE_BJ = "11-12 17:35 至 11-14 11:35（北京时间）采集停机，期间数据缺失"
 
 LOW_BASE_DEPTH_USD = 1000.0
 OKX_NEUTRAL_FUNDING_PCT = 0.01
+MIN_COVERAGE_PCT = 80.0
 
 WINDOW_PAD_HOURS = 48
 PRIOR_7D_HOURS = 7 * 24
@@ -61,7 +65,7 @@ BIG_HOUR_MOVE_PCT = 0.15
 MAJOR_OI_SWING_PCT = 10.0
 MAX_PHASES = 8
 CROWD_CHG_THRESHOLD_PCT = 10.0
-PACK_VERSION = 3
+PACK_VERSION = 4
 
 PACK_FACTS: tuple[str, ...] = (
     "OKX 资金费率历史结算周期未记录（默认 8h，热门币可缩短至 4h/2h/1h），"
@@ -122,6 +126,21 @@ WITH agg AS (
         ) FILTER (
             WHERE trade_status IN ('VALID', 'ZERO')
         ) AS delta_usd,
+        sum(volume_usd) FILTER (
+            WHERE trade_status IN ('VALID', 'ZERO')
+              AND volume_usd >= 0 AND volume_usd < 'Infinity'
+              AND (
+                  (buy_volume_usd IS NOT NULL AND sell_volume_usd IS NOT NULL
+                   AND buy_volume_usd >= 0 AND buy_volume_usd < 'Infinity'
+                   AND sell_volume_usd >= 0 AND sell_volume_usd < 'Infinity')
+                  OR (delta_usd IS NOT NULL AND abs(delta_usd) < 'Infinity')
+              )
+        ) AS delta_paired_volume_usd,
+        count(*) FILTER (
+            WHERE oi_status = 'VALID'
+              AND oi_usd > 0 AND oi_usd < 'Infinity'
+              AND price_close > 0 AND price_close < 'Infinity'
+        )::int AS oi_minutes,
         (array_agg(oi_usd / price_close ORDER BY time DESC) FILTER (
             WHERE oi_status = 'VALID'
               AND oi_usd > 0 AND oi_usd < 'Infinity'
@@ -179,6 +198,30 @@ WITH agg AS (
             WHERE time >= TIMESTAMPTZ '2026-11-05 00:00:00+00'
               AND liq_status IN ('OBSERVED', 'NONE_OBSERVED', 'VALID')
         )::int AS liq_minutes,
+        sum(long_liq_usd) FILTER (
+            WHERE time >= TIMESTAMPTZ '2026-11-05 00:00:00+00'
+              AND liq_status IN ('OBSERVED', 'NONE_OBSERVED', 'VALID')
+              AND trade_status IN ('VALID', 'ZERO')
+              AND volume_usd >= 0 AND volume_usd < 'Infinity'
+              AND long_liq_usd >= 0 AND long_liq_usd < 'Infinity'
+        ) AS liq_paired_long_liq_usd,
+        sum(short_liq_usd) FILTER (
+            WHERE time >= TIMESTAMPTZ '2026-11-05 00:00:00+00'
+              AND liq_status IN ('OBSERVED', 'NONE_OBSERVED', 'VALID')
+              AND trade_status IN ('VALID', 'ZERO')
+              AND volume_usd >= 0 AND volume_usd < 'Infinity'
+              AND short_liq_usd >= 0 AND short_liq_usd < 'Infinity'
+        ) AS liq_paired_short_liq_usd,
+        sum(volume_usd) FILTER (
+            WHERE time >= TIMESTAMPTZ '2026-11-05 00:00:00+00'
+              AND liq_status IN ('OBSERVED', 'NONE_OBSERVED', 'VALID')
+              AND trade_status IN ('VALID', 'ZERO')
+              AND volume_usd >= 0 AND volume_usd < 'Infinity'
+        ) AS liq_paired_volume_usd,
+        count(*) FILTER (
+            WHERE time >= TIMESTAMPTZ '2026-11-08 12:33:00+00'
+              AND obi_10bps_status IN ('VALID', 'ZERO')
+        )::int AS book_minutes,
         avg(bid_depth_10bps_usd) FILTER (
             WHERE time >= TIMESTAMPTZ '2026-11-08 12:33:00+00'
               AND obi_10bps_status IN ('VALID', 'ZERO')
@@ -221,6 +264,8 @@ SELECT
     a.trade_minutes,
     a.volume_usd,
     a.delta_usd,
+    a.delta_paired_volume_usd,
+    a.oi_minutes,
     a.oi_coin,
     a.funding_rate,
     a.account_ls,
@@ -244,6 +289,10 @@ SELECT
     a.long_liq_usd,
     a.short_liq_usd,
     a.liq_minutes,
+    a.liq_paired_long_liq_usd,
+    a.liq_paired_short_liq_usd,
+    a.liq_paired_volume_usd,
+    a.book_minutes,
     a.bid_depth_10bps_usd,
     a.ask_depth_10bps_usd,
     a.obi_10bps,
@@ -272,6 +321,11 @@ SELECT
         WHEN coalesce(trade_minutes, 0) > 0 THEN delta_usd
         ELSE NULL
     END AS delta_usd,
+    CASE
+        WHEN coalesce(trade_minutes, 0) > 0 AND delta_usd IS NOT NULL THEN volume_usd
+        ELSE NULL
+    END AS delta_paired_volume_usd,
+    coalesce(oi_minutes, 0)::int AS oi_minutes,
     CASE
         WHEN oi_usd > 0 AND oi_usd < 'Infinity'
          AND close > 0 AND close < 'Infinity'
@@ -317,6 +371,29 @@ SELECT
         THEN coalesce(trade_minutes, 60)::int
         ELSE 0
     END AS liq_minutes,
+    CASE
+        WHEN hour >= TIMESTAMPTZ '2026-11-05 00:00:00+00'
+         AND coalesce(trade_minutes, 0) > 0
+        THEN long_liq_usd
+        ELSE NULL
+    END AS liq_paired_long_liq_usd,
+    CASE
+        WHEN hour >= TIMESTAMPTZ '2026-11-05 00:00:00+00'
+         AND coalesce(trade_minutes, 0) > 0
+        THEN short_liq_usd
+        ELSE NULL
+    END AS liq_paired_short_liq_usd,
+    CASE
+        WHEN hour >= TIMESTAMPTZ '2026-11-05 00:00:00+00'
+         AND coalesce(trade_minutes, 0) > 0
+        THEN volume_usd
+        ELSE NULL
+    END AS liq_paired_volume_usd,
+    CASE
+        WHEN hour + INTERVAL '1 hour' > TIMESTAMPTZ '2026-11-08 12:33:00+00'
+        THEN coalesce(obi_minutes, 0)::int
+        ELSE 0
+    END AS book_minutes,
     NULL::float8 AS bid_depth_10bps_usd,
     NULL::float8 AS ask_depth_10bps_usd,
     CASE
@@ -530,16 +607,34 @@ def _normalize_hourly_rows(
 
         raw_vol = _finite_nonneg(raw.get("volume_usd"))
         raw_delta = _finite(raw.get("delta_usd"))
+        row_minutes = (
+            max(0, int(raw["minutes"]))
+            if "minutes" in raw and raw["minutes"] is not None
+            else 60
+        )
         if "trade_minutes" in raw and raw["trade_minutes"] is not None:
-            trade_mins = int(raw["trade_minutes"])
+            trade_mins = max(0, int(raw["trade_minutes"]))
         else:
             trade_mins = 60 if (raw_vol is not None or raw_delta is not None) else 0
         if trade_mins <= 0:
             vol_usd = None
             delta_usd = None
+            delta_paired_vol = None
         else:
             vol_usd = raw_vol
             delta_usd = raw_delta
+            raw_dpv = _finite_nonneg(raw.get("delta_paired_volume_usd"))
+            if raw_dpv is not None:
+                delta_paired_vol = raw_dpv
+            elif delta_usd is not None and vol_usd is not None:
+                delta_paired_vol = vol_usd
+            else:
+                delta_paired_vol = None
+
+        if "oi_minutes" in raw and raw["oi_minutes"] is not None:
+            oi_mins = max(0, int(raw["oi_minutes"]))
+        else:
+            oi_mins = 60 if oic is not None else 0
 
         acc_ls = _finite_pos(raw.get("account_ls"))
         tacc = _finite_pos(raw.get("top_account_ls"))
@@ -562,23 +657,62 @@ def _normalize_hourly_rows(
             if liq_mins > 0:
                 long_liq = 0.0 if long_liq is None else long_liq
                 short_liq = 0.0 if short_liq is None else short_liq
+                raw_lpv = _finite_nonneg(raw.get("liq_paired_volume_usd"))
+                if raw_lpv is not None:
+                    liq_paired_vol = raw_lpv if trade_mins > 0 else None
+                    liq_paired_long = (
+                        _finite_nonneg(raw.get("liq_paired_long_liq_usd")) or 0.0
+                        if liq_paired_vol is not None
+                        else None
+                    )
+                    liq_paired_short = (
+                        _finite_nonneg(raw.get("liq_paired_short_liq_usd")) or 0.0
+                        if liq_paired_vol is not None
+                        else None
+                    )
+                elif trade_mins > 0 and vol_usd is not None:
+                    liq_paired_vol = vol_usd
+                    liq_paired_long = long_liq
+                    liq_paired_short = short_liq
+                else:
+                    liq_paired_vol = None
+                    liq_paired_long = None
+                    liq_paired_short = None
             else:
                 long_liq = None
                 short_liq = None
+                liq_paired_vol = None
+                liq_paired_long = None
+                liq_paired_short = None
         else:
             long_liq = None
             short_liq = None
             liq_mins = 0
+            liq_paired_vol = None
+            liq_paired_long = None
+            liq_paired_short = None
 
         if hour_end > OKX_BOOK_START:
             # Retain genuine ZERO depth (0.0) so thin-book spikes are unbiased
             bid_depth = _finite_nonneg(raw.get("bid_depth_10bps_usd"))
             ask_depth = _finite_nonneg(raw.get("ask_depth_10bps_usd"))
             obi_val = _finite(raw.get("obi_10bps"))
+            if "book_minutes" in raw and raw["book_minutes"] is not None:
+                book_mins = max(0, int(raw["book_minutes"]))
+            elif "obi_minutes" in raw and raw["obi_minutes"] is not None:
+                book_mins = max(0, int(raw["obi_minutes"]))
+            else:
+                has_b = (
+                    bid_depth is not None
+                    or ask_depth is not None
+                    or obi_val is not None
+                )
+                book_mins = 60 if has_b else 0
         else:
             bid_depth = None
             ask_depth = None
             obi_val = None
+            book_mins = 0
 
         out.append(
             {
@@ -588,9 +722,12 @@ def _normalize_hourly_rows(
                 "high": hi,
                 "low": lo,
                 "close": close,
+                "minutes": row_minutes,
                 "trade_minutes": trade_mins,
                 "volume_usd": vol_usd,
                 "delta_usd": delta_usd,
+                "delta_paired_volume_usd": delta_paired_vol,
+                "oi_minutes": oi_mins,
                 "oi_coin": oic,
                 "funding_pct": fr_pct,
                 "account_ls": acc_ls,
@@ -600,7 +737,11 @@ def _normalize_hourly_rows(
                 "long_liq_usd": long_liq,
                 "short_liq_usd": short_liq,
                 "liq_minutes": liq_mins,
+                "liq_paired_long_liq_usd": liq_paired_long,
+                "liq_paired_short_liq_usd": liq_paired_short,
+                "liq_paired_volume_usd": liq_paired_vol,
                 "liq_before_1206": hour < LIQ_LATE_FIX_UTC,
+                "book_minutes": book_mins,
                 "bid_depth_10bps_usd": bid_depth,
                 "ask_depth_10bps_usd": ask_depth,
                 "obi_10bps": obi_val,
@@ -817,6 +958,36 @@ def split_contiguous_phases(
     return split_spans
 
 
+def _span_coverage(
+    seg: Sequence[Mapping[str, Any]],
+    *,
+    span_hours: int | None = None,
+) -> tuple[int, float, float, float]:
+    """Return (phase_minutes, trade_cov_pct, oi_cov_pct, book_cov_pct)."""
+    if not seg:
+        return 0, 0.0, 0.0, 0.0
+    wall_hours = max(
+        len(seg),
+        int((seg[-1]["hour"] - seg[0]["hour"]).total_seconds() // 3600) + 1,
+        span_hours or 0,
+    )
+    phase_minutes = max(
+        wall_hours * 60,
+        sum(int(r.get("minutes") or 0) for r in seg),
+    )
+    if phase_minutes <= 0:
+        return 0, 0.0, 0.0, 0.0
+    trade_mins = sum(int(r.get("trade_minutes") or 0) for r in seg)
+    oi_mins = sum(int(r.get("oi_minutes") or 0) for r in seg)
+    book_mins = sum(int(r.get("book_minutes") or 0) for r in seg)
+    return (
+        phase_minutes,
+        round(min(100.0, trade_mins / phase_minutes * 100.0), 1),
+        round(min(100.0, oi_mins / phase_minutes * 100.0), 1),
+        round(min(100.0, book_mins / phase_minutes * 100.0), 1),
+    )
+
+
 def _summarize_phase(
     phase_id: str,
     rows: Sequence[Mapping[str, Any]],
@@ -834,6 +1005,9 @@ def _summarize_phase(
     """Compute exact metrics and precomputed ratios for contiguous rows[a..b]."""
     seg = rows[a : b + 1]
     prev = rows[a - 1] if a > 0 else None
+    _, trade_cov_pct, oi_cov_pct, book_cov_pct = _span_coverage(seg)
+    trade_partial = trade_cov_pct < MIN_COVERAGE_PCT
+    oi_partial = oi_cov_pct < MIN_COVERAGE_PCT
 
     px_start = float(prev["close"]) if prev is not None else float(seg[0]["open"])
     px_end = float(seg[-1]["close"])
@@ -850,7 +1024,10 @@ def _summarize_phase(
     end_oic = oic_vals[-1][1] if oic_vals else None
     oic_chg = (
         (end_oic / prev_oic - 1.0) * 100.0
-        if prev_oic is not None and end_oic is not None and prev_oic > 0
+        if not oi_partial
+        and prev_oic is not None
+        and end_oic is not None
+        and prev_oic > 0
         else None
     )
     oic_max = max(oic_vals, key=lambda x: x[1]) if oic_vals else None
@@ -876,14 +1053,21 @@ def _summarize_phase(
         delta_sum_m = (
             round(delta_sum_usd / 1e6, 2) if delta_sum_usd is not None else None
         )
+        delta_paired_vol = sum(
+            float(r["delta_paired_volume_usd"])
+            for r in delta_rows
+            if r["delta_paired_volume_usd"] is not None
+        )
         delta_vol_pct = (
-            round(delta_sum_usd / vol_sum_usd * 100.0, 1)
-            if delta_sum_usd is not None and vol_sum_usd > 0
+            round(delta_sum_usd / delta_paired_vol * 100.0, 1)
+            if not trade_partial and delta_sum_usd is not None and delta_paired_vol > 0
             else None
         )
         vol_vs_pre_x = (
             round(vol_per_h_usd / pre_vol_per_h_usd, 2)
-            if pre_vol_per_h_usd is not None and pre_vol_per_h_usd > 0
+            if not trade_partial
+            and pre_vol_per_h_usd is not None
+            and pre_vol_per_h_usd > 0
             else None
         )
     else:
@@ -975,19 +1159,31 @@ def _summarize_phase(
     if has_liq:
         lliq_usd = sum(float(r["long_liq_usd"] or 0.0) for r in liq_rows)
         sliq_usd = sum(float(r["short_liq_usd"] or 0.0) for r in liq_rows)
-        liq_vol_rows = [r for r in liq_rows if r["volume_usd"] is not None]
-        liq_vol_usd = (
-            sum(float(r["volume_usd"]) for r in liq_vol_rows) if liq_vol_rows else 0.0
+        paired_liq_rows = [
+            r
+            for r in liq_rows
+            if r["trade_minutes"] > 0 and r["liq_paired_volume_usd"] is not None
+        ]
+        paired_liq_vol = sum(float(r["liq_paired_volume_usd"]) for r in paired_liq_rows)
+        paired_lliq = sum(
+            float(r["liq_paired_long_liq_usd"] or 0.0) for r in paired_liq_rows
+        )
+        paired_sliq = sum(
+            float(r["liq_paired_short_liq_usd"] or 0.0) for r in paired_liq_rows
         )
         max_s = max(liq_rows, key=lambda r: float(r["short_liq_usd"] or 0.0))
         max_l = max(liq_rows, key=lambda r: float(r["long_liq_usd"] or 0.0))
         long_liq_k = round(lliq_usd / 1e3, 1)
         short_liq_k = round(sliq_usd / 1e3, 1)
         long_liq_vol_pct = (
-            round(lliq_usd / liq_vol_usd * 100.0, 2) if liq_vol_usd > 0 else None
+            round(paired_lliq / paired_liq_vol * 100.0, 2)
+            if not trade_partial and paired_liq_vol > 0
+            else None
         )
         short_liq_vol_pct = (
-            round(sliq_usd / liq_vol_usd * 100.0, 2) if liq_vol_usd > 0 else None
+            round(paired_sliq / paired_liq_vol * 100.0, 2)
+            if not trade_partial and paired_liq_vol > 0
+            else None
         )
         max_short_liq_k = round(float(max_s["short_liq_usd"] or 0.0) / 1e3, 1)
         max_short_liq_at = max_s["bj"]
@@ -1079,6 +1275,11 @@ def _summarize_phase(
         "start_bj": fmt_bj(seg[0]["hour"], end_of_hour=False),
         "end_bj": fmt_bj(seg[-1]["hour"], end_of_hour=True),
         "hours": len(seg),
+        "trade_coverage_pct": trade_cov_pct,
+        "oi_coverage_pct": oi_cov_pct,
+        "book_coverage_pct": book_cov_pct,
+        "trade_partial": trade_partial,
+        "oi_partial": oi_partial,
         "has_trade": has_trade,
         "has_liq": has_liq,
         "has_book": has_book,
@@ -1470,12 +1671,17 @@ def build_okx_report_pack_from_rows(
     vol_7d_mean_usd = (sum(vol_7d_vals) / len(vol_7d_vals)) if vol_7d_vals else None
     vol_7d_mean_m = (vol_7d_mean_usd / 1e6) if vol_7d_mean_usd is not None else None
     vol_7d_med_m = (median(vol_7d_vals) / 1e6) if vol_7d_vals else None
+    _, pre_trade_cov_pct, _, _ = _span_coverage(pre_rows)
     pre_48_vols = [
         float(r["volume_usd"])
         for r in pre_rows
         if r["trade_minutes"] > 0 and r["volume_usd"] is not None
     ]
-    pre_48_mean_usd = (sum(pre_48_vols) / len(pre_48_vols)) if pre_48_vols else None
+    pre_48_mean_usd = (
+        (sum(pre_48_vols) / len(pre_48_vols))
+        if pre_48_vols and pre_trade_cov_pct >= MIN_COVERAGE_PCT
+        else None
+    )
     pre_48_med_m = (median(pre_48_vols) / 1e6) if pre_48_vols else None
     pre_vol_base_usd = (
         pre_48_mean_usd if pre_48_mean_usd is not None else vol_7d_mean_usd
@@ -1529,6 +1735,44 @@ def build_okx_report_pack_from_rows(
     if has_low_base_book:
         data_quality.append("book_low_base")
 
+    low_coverage_phases = [
+        {
+            "id": p["id"],
+            "start_bj": p["start_bj"],
+            "end_bj": p["end_bj"],
+            "trade_coverage_pct": p["trade_coverage_pct"],
+            "oi_coverage_pct": p["oi_coverage_pct"],
+            "book_coverage_pct": p["book_coverage_pct"],
+            "trade_partial": p["trade_partial"],
+            "oi_partial": p["oi_partial"],
+        }
+        for p in phases
+        if p["trade_coverage_pct"] < MIN_COVERAGE_PCT
+        or p["oi_coverage_pct"] < MIN_COVERAGE_PCT
+        or p["book_coverage_pct"] < MIN_COVERAGE_PCT
+    ]
+    trade_partial_phases = [p["id"] for p in phases if p["trade_partial"]]
+    oi_partial_phases = [p["id"] for p in phases if p["oi_partial"]]
+    if any(p["trade_partial"] and p["has_trade"] for p in phases):
+        data_quality.append(
+            "trade_partial_phases:"
+            + ",".join(p["id"] for p in phases if p["trade_partial"] and p["has_trade"])
+        )
+    if oi_partial_phases:
+        data_quality.append("oi_partial_phases:" + ",".join(oi_partial_phases))
+
+    span_start_utc = min(rows[0]["hour"], start_at) if rows else start_at
+    span_end_utc = (
+        max(rows[-1]["hour"] + HOUR, (end_at or top_at) + HOUR)
+        if rows
+        else (end_at or top_at) + HOUR
+    )
+    overlaps_downtime = (
+        span_start_utc < OKX_DOWNTIME_END_UTC and span_end_utc > OKX_DOWNTIME_START_UTC
+    )
+    if overlaps_downtime:
+        data_quality.append("collector_downtime_1112_1114")
+
     oi_pre = float(pre_ref["oi_coin"]) if pre_ref and pre_ref["oi_coin"] else None
     px_pre = float(pre_ref["close"]) if pre_ref else None
     acc_pre = (
@@ -1575,6 +1819,12 @@ def build_okx_report_pack_from_rows(
         default=None,
     )
 
+    s2t_span_h = max(1, int((top_at - start_at).total_seconds() // 3600) + 1)
+    _, s2t_trade_cov, s2t_oi_cov, s2t_book_cov = _span_coverage(
+        top_rows, span_hours=s2t_span_h
+    )
+    s2t_trade_partial = s2t_trade_cov < MIN_COVERAGE_PCT
+    s2t_oi_partial = s2t_oi_cov < MIN_COVERAGE_PCT
     top_trade_rows = [
         r for r in top_rows if r["trade_minutes"] > 0 and r["volume_usd"] is not None
     ]
@@ -1592,6 +1842,11 @@ def build_okx_report_pack_from_rows(
     s2t_delta_rows = [r for r in top_trade_rows if r["delta_usd"] is not None]
     s2t_delta_usd = (
         sum(float(r["delta_usd"]) for r in s2t_delta_rows) if s2t_delta_rows else None
+    )
+    s2t_delta_paired_vol = sum(
+        float(r["delta_paired_volume_usd"])
+        for r in s2t_delta_rows
+        if r["delta_paired_volume_usd"] is not None
     )
     top_accs = [float(r["account_ls"]) for r in top_rows if r["account_ls"] is not None]
     top_tpos = [
@@ -1646,7 +1901,9 @@ def build_okx_report_pack_from_rows(
         "oi_coin_start": _round_opt(oi_pre / oi_div if oi_pre else None, 2),
         "oi_coin_top": _round_opt(top_oic_end / oi_div if top_oic_end else None, 2),
         "oi_coin_chg_pct": _round_opt(
-            (top_oic_end / oi_pre - 1.0) * 100.0 if oi_pre and top_oic_end else None,
+            (top_oic_end / oi_pre - 1.0) * 100.0
+            if not s2t_oi_partial and oi_pre and top_oic_end
+            else None,
             1,
         ),
         "oi_coin_peak_ratio": _round_opt(
@@ -1659,14 +1916,21 @@ def build_okx_report_pack_from_rows(
         "tpos_top": _round_opt(tpos_s2t_top, 3),
         "tpos_chg_pct": tpos_chg_pct,
         "crowd_diverge": crowd_diverge,
+        "trade_coverage_pct": s2t_trade_cov,
+        "oi_coverage_pct": s2t_oi_cov,
+        "book_coverage_pct": s2t_book_cov,
+        "trade_partial": s2t_trade_partial,
+        "oi_partial": s2t_oi_partial,
         "has_trade": bool(top_trade_rows),
         "vol_sum_m": round(s2t_vol_usd / 1e6, 2) if s2t_vol_usd is not None else None,
         "delta_sum_m": (
             round(s2t_delta_usd / 1e6, 2) if s2t_delta_usd is not None else None
         ),
         "delta_vol_pct": (
-            round(s2t_delta_usd / s2t_vol_usd * 100.0, 1)
-            if s2t_delta_usd is not None and s2t_vol_usd and s2t_vol_usd > 0
+            round(s2t_delta_usd / s2t_delta_paired_vol * 100.0, 1)
+            if not s2t_trade_partial
+            and s2t_delta_usd is not None
+            and s2t_delta_paired_vol > 0
             else None
         ),
         "has_liq": bool(top_liq_rows),
@@ -1675,16 +1939,25 @@ def build_okx_report_pack_from_rows(
     if top_liq_rows:
         s2t_sliq = sum(float(r["short_liq_usd"] or 0.0) for r in top_liq_rows)
         s2t_lliq = sum(float(r["long_liq_usd"] or 0.0) for r in top_liq_rows)
-        s2t_lvol = sum(
-            float(r["volume_usd"]) for r in top_liq_rows if r["volume_usd"] is not None
-        )
+        s2t_paired = [
+            r
+            for r in top_liq_rows
+            if r["trade_minutes"] > 0 and r["liq_paired_volume_usd"] is not None
+        ]
+        s2t_pvol = sum(float(r["liq_paired_volume_usd"]) for r in s2t_paired)
+        s2t_psliq = sum(float(r["liq_paired_short_liq_usd"] or 0.0) for r in s2t_paired)
+        s2t_plliq = sum(float(r["liq_paired_long_liq_usd"] or 0.0) for r in s2t_paired)
         start_to_top["short_liq_k"] = round(s2t_sliq / 1e3, 1)
         start_to_top["long_liq_k"] = round(s2t_lliq / 1e3, 1)
         start_to_top["short_liq_vol_pct"] = (
-            round(s2t_sliq / s2t_lvol * 100.0, 2) if s2t_lvol > 0 else None
+            round(s2t_psliq / s2t_pvol * 100.0, 2)
+            if not s2t_trade_partial and s2t_pvol > 0
+            else None
         )
         start_to_top["long_liq_vol_pct"] = (
-            round(s2t_lliq / s2t_lvol * 100.0, 2) if s2t_lvol > 0 else None
+            round(s2t_plliq / s2t_pvol * 100.0, 2)
+            if not s2t_trade_partial and s2t_pvol > 0
+            else None
         )
         start_to_top["liq_lower_bound_strong"] = any(
             bool(r.get("liq_before_1206")) for r in top_liq_rows
@@ -1709,6 +1982,16 @@ def build_okx_report_pack_from_rows(
         else None
     )
     post_top_px_end = float(post_top_rows[-1]["close"]) if post_top_rows else None
+    t2e_span_h = (
+        max(1, int((end_at - top_at).total_seconds() // 3600))
+        if end_at is not None and end_at > top_at
+        else None
+    )
+    _, t2e_trade_cov, t2e_oi_cov, t2e_book_cov = _span_coverage(
+        post_top_rows, span_hours=t2e_span_h
+    )
+    t2e_trade_partial = bool(post_top_rows) and t2e_trade_cov < MIN_COVERAGE_PCT
+    t2e_oi_partial = bool(post_top_rows) and t2e_oi_cov < MIN_COVERAGE_PCT
     post_trade_rows = [
         r
         for r in post_top_rows
@@ -1730,6 +2013,11 @@ def build_okx_report_pack_from_rows(
     t2l_delta_rows = [r for r in post_trade_rows if r["delta_usd"] is not None]
     t2l_delta_usd = (
         sum(float(r["delta_usd"]) for r in t2l_delta_rows) if t2l_delta_rows else None
+    )
+    t2l_delta_paired_vol = sum(
+        float(r["delta_paired_volume_usd"])
+        for r in t2l_delta_rows
+        if r["delta_paired_volume_usd"] is not None
     )
     top_to_end: dict[str, Any] = {
         "top_bj": fmt_bj(top_at),
@@ -1754,18 +2042,25 @@ def build_okx_report_pack_from_rows(
         ),
         "oi_coin_chg_pct": _round_opt(
             (post_top_oic_end / top_oic_end - 1.0) * 100.0
-            if top_oic_end and post_top_oic_end
+            if not t2e_oi_partial and top_oic_end and post_top_oic_end
             else None,
             1,
         ),
+        "trade_coverage_pct": t2e_trade_cov,
+        "oi_coverage_pct": t2e_oi_cov,
+        "book_coverage_pct": t2e_book_cov,
+        "trade_partial": t2e_trade_partial,
+        "oi_partial": t2e_oi_partial,
         "has_trade": bool(post_trade_rows),
         "vol_sum_m": round(t2l_vol_usd / 1e6, 2) if t2l_vol_usd is not None else None,
         "delta_sum_m": (
             round(t2l_delta_usd / 1e6, 2) if t2l_delta_usd is not None else None
         ),
         "delta_vol_pct": (
-            round(t2l_delta_usd / t2l_vol_usd * 100.0, 1)
-            if t2l_delta_usd is not None and t2l_vol_usd and t2l_vol_usd > 0
+            round(t2l_delta_usd / t2l_delta_paired_vol * 100.0, 1)
+            if not t2e_trade_partial
+            and t2l_delta_usd is not None
+            and t2l_delta_paired_vol > 0
             else None
         ),
         "has_liq": bool(post_liq_rows),
@@ -1774,16 +2069,25 @@ def build_okx_report_pack_from_rows(
     if post_liq_rows:
         t2l_sliq = sum(float(r["short_liq_usd"] or 0.0) for r in post_liq_rows)
         t2l_lliq = sum(float(r["long_liq_usd"] or 0.0) for r in post_liq_rows)
-        t2l_lvol = sum(
-            float(r["volume_usd"]) for r in post_liq_rows if r["volume_usd"] is not None
-        )
+        t2l_paired = [
+            r
+            for r in post_liq_rows
+            if r["trade_minutes"] > 0 and r["liq_paired_volume_usd"] is not None
+        ]
+        t2l_pvol = sum(float(r["liq_paired_volume_usd"]) for r in t2l_paired)
+        t2l_psliq = sum(float(r["liq_paired_short_liq_usd"] or 0.0) for r in t2l_paired)
+        t2l_plliq = sum(float(r["liq_paired_long_liq_usd"] or 0.0) for r in t2l_paired)
         top_to_end["short_liq_k"] = round(t2l_sliq / 1e3, 1)
         top_to_end["long_liq_k"] = round(t2l_lliq / 1e3, 1)
         top_to_end["short_liq_vol_pct"] = (
-            round(t2l_sliq / t2l_lvol * 100.0, 2) if t2l_lvol > 0 else None
+            round(t2l_psliq / t2l_pvol * 100.0, 2)
+            if not t2e_trade_partial and t2l_pvol > 0
+            else None
         )
         top_to_end["long_liq_vol_pct"] = (
-            round(t2l_lliq / t2l_lvol * 100.0, 2) if t2l_lvol > 0 else None
+            round(t2l_plliq / t2l_pvol * 100.0, 2)
+            if not t2e_trade_partial and t2l_pvol > 0
+            else None
         )
         top_to_end["liq_lower_bound_strong"] = any(
             bool(r.get("liq_before_1206")) for r in post_liq_rows
@@ -1972,6 +2276,13 @@ def build_okx_report_pack_from_rows(
             "has_top_account_ls": bool(tacc_present),
             "top_account_ls_partial": tacc_partial,
             "top_account_ls_missing_hours": tacc_missing_h,
+            "low_coverage_phases": low_coverage_phases,
+            "trade_partial_phases": trade_partial_phases,
+            "oi_partial_phases": oi_partial_phases,
+            "collector_downtime_overlap": overlaps_downtime,
+            "collector_downtime_note": (
+                OKX_DOWNTIME_NOTE_BJ if overlaps_downtime else None
+            ),
         },
         "facts": list(PACK_FACTS),
         "aggregates": {
@@ -2097,6 +2408,11 @@ def build_pack_summary(pack: Mapping[str, Any] | None) -> dict[str, Any]:
                 "start_bj": p.get("start_bj"),
                 "end_bj": p.get("end_bj"),
                 "hours": p.get("hours"),
+                "trade_coverage_pct": p.get("trade_coverage_pct"),
+                "oi_coverage_pct": p.get("oi_coverage_pct"),
+                "book_coverage_pct": p.get("book_coverage_pct"),
+                "trade_partial": p.get("trade_partial"),
+                "oi_partial": p.get("oi_partial"),
                 "price": p.get("price"),
                 "oi_coin": p.get("oi_coin"),
                 "volume_m": p.get("volume_m"),
@@ -2214,6 +2530,24 @@ def format_pack_for_prompt(pack: Mapping[str, Any]) -> str:
     tacc_desc = _gap_desc("tacc", "大户账户人数多空比（top_account_ls）")
     if tacc_desc:
         gap_parts.append(tacc_desc)
+    low_cov = gaps.get("low_coverage_phases") or []
+    if low_cov:
+        cov_items: list[str] = []
+        for entry in low_cov:
+            bits: list[str] = []
+            tc = entry.get("trade_coverage_pct")
+            oc = entry.get("oi_coverage_pct")
+            bc = entry.get("book_coverage_pct")
+            if tc is not None and float(tc) < MIN_COVERAGE_PCT:
+                bits.append(f"成交 {tc}%")
+            if oc is not None and float(oc) < MIN_COVERAGE_PCT:
+                bits.append(f"持仓 {oc}%")
+            if bc is not None and float(bc) < MIN_COVERAGE_PCT:
+                bits.append(f"盘口 {bc}%")
+            if bits:
+                cov_items.append(f"{entry['id']}({', '.join(bits)})")
+        if cov_items:
+            gap_parts.append("低覆盖阶段（<80%）：" + "、".join(cov_items))
     gap_parts.append("无现货数据和新闻")
 
     if win.get("cycle_high_exceeds_top"):
@@ -2223,6 +2557,9 @@ def format_pack_for_prompt(pack: Mapping[str, Any]) -> str:
             f"{pack['aggregates']['start_to_top']['price_top']}，报告必须说明。"
         )
     lines.append("数据缺口：" + "；".join(gap_parts))
+    if gaps.get("collector_downtime_overlap"):
+        dt_note = gaps.get("collector_downtime_note") or OKX_DOWNTIME_NOTE_BJ
+        lines.append(f"采集停机说明：{dt_note}")
 
     lines.append("\n## 硬事实（必须遵守）")
     for fact in pack.get("facts", ()):
@@ -2263,6 +2600,12 @@ def format_pack_for_prompt(pack: Mapping[str, Any]) -> str:
         if s2t.get("has_trade")
         else "无成交/主动买卖数据"
     )
+    s2t_partial_tag = (
+        f" [trade_partial: 成交覆盖 {s2t.get('trade_coverage_pct')}% < 80%，"
+        "占比已置空，禁止引用]"
+        if s2t.get("trade_partial")
+        else ""
+    )
     lines.append(
         f"- 起涨→见顶（{s2t['start_bj']}→{s2t['top_bj']}）："
         f"价格 {s2t['price_start']}→{s2t['price_top']} ({s2t_px_chg})；"
@@ -2270,7 +2613,7 @@ def format_pack_for_prompt(pack: Mapping[str, Any]) -> str:
         f"{_fmt_num(s2t['oi_coin_top'], unit)} "
         f"({_fmt_num(s2t['oi_coin_chg_pct'], '%')}，"
         f"峰值倍数 {_fmt_num(s2t['oi_coin_peak_ratio'], 'x')})；"
-        f"{s2t_trade}{s2t_liq_note}；"
+        f"{s2t_trade}{s2t_liq_note}{s2t_partial_tag}；"
         f"人群变化：全部账户 {_fmt_signed(s2t.get('account_ls_chg_pct'), '%')}，"
         f"大户持仓 {_fmt_signed(s2t.get('tpos_chg_pct'), '%')}，"
         f"crowd_diverge={bool(s2t.get('crowd_diverge'))}"
@@ -2294,6 +2637,12 @@ def format_pack_for_prompt(pack: Mapping[str, Any]) -> str:
         if t2e.get("has_trade")
         else "无成交/主动买卖数据"
     )
+    t2e_partial_tag = (
+        f" [trade_partial: 成交覆盖 {t2e.get('trade_coverage_pct')}% < 80%，"
+        "占比已置空，禁止引用]"
+        if t2e.get("trade_partial")
+        else ""
+    )
     lines.append(
         f"- 见顶→结束（{t2e['top_bj']}→{_fmt_num(t2e['end_bj'])}）："
         f"价格 {t2e['price_top']}→{_fmt_num(t2e['price_end'])} "
@@ -2301,7 +2650,7 @@ def format_pack_for_prompt(pack: Mapping[str, Any]) -> str:
         f"持仓(币) {_fmt_num(t2e['oi_coin_top'], unit)}→"
         f"{_fmt_num(t2e['oi_coin_end'], unit)} "
         f"({_fmt_num(t2e['oi_coin_chg_pct'], '%')})；"
-        f"{t2e_trade}{t2e_liq_note}"
+        f"{t2e_trade}{t2e_liq_note}{t2e_partial_tag}"
     )
 
     lines.append(
@@ -2326,8 +2675,20 @@ def format_pack_for_prompt(pack: Mapping[str, Any]) -> str:
         tpos = ph["top_position_ls"]
         tacc = ph["top_account_ls"]
         basis = ph["basis_bps"]
+        cov_flags: list[str] = []
+        if ph.get("trade_partial"):
+            cov_flags.append(
+                f"trade_partial({ph.get('trade_coverage_pct')}%<80%，"
+                "禁引爆仓/delta占比及成交倍数)"
+            )
+        if ph.get("oi_partial"):
+            cov_flags.append(
+                f"oi_partial({ph.get('oi_coverage_pct')}%<80%，oi变化%置空)"
+            )
+        cov_suffix = (" [" + "; ".join(cov_flags) + "]") if cov_flags else ""
         lines.append(
-            f"\n### {ph['id']} {ph['start_bj']}→{ph['end_bj']} ({ph['hours']}h)"
+            f"\n### {ph['id']} {ph['start_bj']}→{ph['end_bj']} "
+            f"({ph['hours']}h){cov_suffix}"
         )
         lines.append(
             f"  px {px['start']}→{px['end']} ({px['chg_pct']:+.1f}%) "
