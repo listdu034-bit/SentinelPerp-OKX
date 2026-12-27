@@ -9,7 +9,7 @@ from typing import Any
 from backend.features.hourly import HOUR
 from backend.library import okx_report_pack as pack_mod
 from backend.library import okx_reports as rep_mod
-from backend.library.okx_atoms import Atom, MINUTE_COLUMNS, compute_atoms
+from backend.library.okx_atoms import MINUTE_COLUMNS, Atom, compute_atoms
 
 UTC = timezone.utc
 MINUTE = timedelta(minutes=1)
@@ -897,4 +897,3 @@ def test_select_timeline_moments_caps_repeated_funding_atoms_per_phase():
     }
     assert len(fund_in_rise) == 1
     assert other_in_rise == {name for _, name, _, _ in diverse}
-

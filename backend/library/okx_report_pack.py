@@ -631,9 +631,8 @@ def _extract_minute_row(
 
     acc_time_raw = raw.get("account_ls_time")
     acc_time = _as_utc(acc_time_raw) if acc_time_raw is not None else None
-    acc_ok = (
-        str(raw.get("account_ls_status") or "") == "VALID"
-        and (acc_time is None or acc_time <= t_end)
+    acc_ok = str(raw.get("account_ls_status") or "") == "VALID" and (
+        acc_time is None or acc_time <= t_end
     )
     acc = _round_opt(_finite_pos(raw.get("account_ls_ratio")), 3) if acc_ok else None
 
@@ -652,9 +651,8 @@ def _extract_minute_row(
 
     fr_time_raw = raw.get("funding_time")
     fr_time = _as_utc(fr_time_raw) if fr_time_raw is not None else None
-    fr_ok = (
-        str(raw.get("funding_status") or "") == "VALID"
-        and (fr_time is None or fr_time <= t_end)
+    fr_ok = str(raw.get("funding_status") or "") == "VALID" and (
+        fr_time is None or fr_time <= t_end
     )
     fr_raw = _finite(raw.get("funding_rate")) if fr_ok else None
     fr_bp = round(fr_raw * 1e4, 2) if fr_raw is not None else None
@@ -997,9 +995,7 @@ def build_timeline_block(
     )
 
     atom_list = (
-        list(atoms)
-        if atoms is not None
-        else list(compute_atoms(symbol, valid_raw))
+        list(atoms) if atoms is not None else list(compute_atoms(symbol, valid_raw))
     )
     chosen = select_timeline_moments(
         atom_list,

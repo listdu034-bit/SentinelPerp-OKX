@@ -290,12 +290,27 @@ def _valid_report_for_pack(pack: dict[str, Any]) -> dict[str, Any]:
             else "no_clear_crowd_signal"
         )
     )
+    tl_moments = list(((pack.get("timeline") or {}).get("moments")) or ())
+    timeline_out: list[str] = []
+    if tl_moments:
+        m0 = tl_moments[0]
+        m0_rows = [
+            *(r for r in (m0.get("pre_summary"),) if isinstance(r, dict)),
+            *(r for r in (m0.get("rows") or ()) if isinstance(r, dict)),
+            *(r for r in (m0.get("post_summary"),) if isinstance(r, dict)),
+        ]
+        m0_px = next((r["px"] for r in m0_rows if r.get("px") is not None), None)
+        if m0_px is not None:
+            timeline_out.append(f"{m0['t_bj']} 价格运行至 {m0_px}，关键分钟节点异动。")
+        else:
+            timeline_out.append(f"{m0['t_bj']} 关键分钟节点出现异动。")
     return {
         "one_liner": (
             f"价格从 {s2t['price_start']} 涨至 {s2t['price_top']}，"
             f"随后回落至 {t2e['price_end']}。"
         ),
         "phases": phases_out,
+        "timeline": timeline_out,
         "anomalies": [],
         "tags": {
             "rise_driver": rise_tags,
