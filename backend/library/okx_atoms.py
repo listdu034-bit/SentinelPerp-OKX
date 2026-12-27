@@ -929,7 +929,9 @@ def compute_atoms(
             neg_hit = fr_now <= -0.0005 or (
                 fr_diff60 is not None and fr_diff60 <= -0.0003
             )
-            pos_hit = fr_now >= 0.0005 or (fr_diff60 is not None and fr_diff60 >= 0.0003)
+            pos_hit = fr_now >= 0.0005 or (
+                fr_diff60 is not None and fr_diff60 >= 0.0003
+            )
             if neg_hit:
                 st_neg = max(
                     abs(fr_now) / 0.0005 if fr_now <= -0.0005 else 0.0,
