@@ -36,6 +36,7 @@ COOLDOWN_10M = timedelta(minutes=10)
 DOWNTIME_START = datetime(2026, 11, 12, 9, 35, tzinfo=UTC)
 DOWNTIME_END = datetime(2026, 11, 14, 3, 36, tzinfo=UTC)
 BOOK_START_UTC = datetime(2026, 11, 8, 12, 33, tzinfo=UTC)
+OKX_LIQ_START = datetime(2026, 11, 5, 0, 0, tzinfo=UTC)
 TPOS_START_UTC = datetime(2026, 12, 13, 3, 1, tzinfo=UTC)
 LIQ_ACCURATE_START_UTC = datetime(2026, 12, 6, 0, 0, tzinfo=UTC)
 
@@ -415,6 +416,7 @@ def compute_atoms(
     high_24h = _SlidingMax(WINDOW_24H)
     amp_15 = _SlidingSum(win15_span)
     vol_15 = _SlidingSum(win15_span)
+    taker_vol_15 = _SlidingSum(win15_span)
     delta_15 = _SlidingSum(win15_span)
     ats_vol_15 = _SlidingSum(win15_span)
     ats_tc_15 = _SlidingSum(win15_span)
@@ -441,7 +443,8 @@ def compute_atoms(
     bl_depth24 = _RollingBaseline(WINDOW_24H)
     bl_basis15 = _RollingBaseline(WINDOW_7D)
 
-    # Gap-resettable state & cooldown tracker
+    # Gap-resettable state, sort guard & cooldown tracker
+    last_raw_t: datetime | None = None
     prev_t: datetime | None = None
     last_acc_ls_time: datetime | None = None
     last_tpos_ls_time: datetime | None = None
@@ -477,6 +480,12 @@ def compute_atoms(
 
     for raw in rows:
         t = _as_utc(raw["time"])
+        if last_raw_t is not None and t <= last_raw_t:
+            raise ValueError(
+                "Input rows must be strictly sorted by ascending time: "
+                f"{t.isoformat()} <= {last_raw_t.isoformat()}"
+            )
+        last_raw_t = t
         if DOWNTIME_START <= t < DOWNTIME_END:
             # Downtime excluded: force gap reset on next valid minute
             prev_t = None
@@ -586,7 +595,9 @@ def compute_atoms(
                 del_v = 0.0
 
         vol_15.push(t, vol_v)
-        delta_15.push(t, del_v if (vol_v is not None and del_v is not None) else None)
+        paired_ok = vol_v is not None and del_v is not None
+        taker_vol_15.push(t, vol_v if paired_ok else None)
+        delta_15.push(t, del_v if paired_ok else None)
 
         vol_15m: float | None = None
         if vol_15.count >= MIN_VALID_15M:
@@ -614,13 +625,13 @@ def compute_atoms(
                     )
                 if (
                     delta_15.count >= MIN_VALID_15M
-                    and vol_15m > 0.0
+                    and taker_vol_15.total > 0.0
                     and vol_15m >= vol_p90
                 ):
-                    d_pct = delta_15.total / vol_15m
+                    d_pct = delta_15.total / taker_vol_15.total
                     d_vals = {
                         "d_pct_15m": d_pct,
-                        "vol_15m": vol_15m,
+                        "vol_15m": taker_vol_15.total,
                         "vol_p90": vol_p90,
                     }
                     if d_pct >= 0.15:
@@ -969,31 +980,33 @@ def compute_atoms(
                         {"basis_15m": bas_mean, "p02": p02},
                     )
 
-        # ---- 8. Liquidations (Part-B-only B2 & B3) ----
+        # ---- 8. Liquidations (Part-B-only B2 & B3, >= OKX_LIQ_START) ----
         liq_stat = _opt_str(raw.get("liq_status"))
         sl_v: float | None = None
         ll_v: float | None = None
-        if liq_stat == "OBSERVED":
-            sl_v = _finite_nonneg(raw.get("short_liq_usd"))
-            if sl_v is None:
+        if t >= OKX_LIQ_START:
+            if liq_stat == "OBSERVED":
+                sl_v = _finite_nonneg(raw.get("short_liq_usd"))
+                if sl_v is None:
+                    sl_v = 0.0
+                ll_v = _finite_nonneg(raw.get("long_liq_usd"))
+                if ll_v is None:
+                    ll_v = 0.0
+            elif liq_stat == "NONE_OBSERVED":
                 sl_v = 0.0
-            ll_v = _finite_nonneg(raw.get("long_liq_usd"))
-            if ll_v is None:
                 ll_v = 0.0
-        elif liq_stat == "NONE_OBSERVED":
-            sl_v = 0.0
-            ll_v = 0.0
         sliq_15.push(t, sl_v)
         lliq_15.push(t, ll_v)
 
         if (
-            liq_stat == "OBSERVED"
+            t >= OKX_LIQ_START
+            and liq_stat == "OBSERVED"
             and sliq_15.count >= MIN_VALID_15M
             and vol_15m is not None
         ):
             liq_floor = max(10_000.0, 0.01 * vol_15m)
             lb_flag = 1.0 if t < LIQ_ACCURATE_START_UTC else 0.0
-            if sliq_15.total >= liq_floor:
+            if sl_v is not None and sl_v > 0.0 and sliq_15.total >= liq_floor:
                 _emit(
                     t,
                     "SHORT_LIQ_BURST_15M",
@@ -1004,7 +1017,7 @@ def compute_atoms(
                         "liq_lower_bound_strong": lb_flag,
                     },
                 )
-            if lliq_15.total >= liq_floor:
+            if ll_v is not None and ll_v > 0.0 and lliq_15.total >= liq_floor:
                 _emit(
                     t,
                     "LONG_LIQ_BURST_15M",
