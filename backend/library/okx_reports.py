@@ -414,10 +414,8 @@ _STRUCTURAL_RE = re.compile(
     r"(?=\s*(?:以下|以上|附近|下方|上方|左右|。|，|；|）|\)|$))",
     re.IGNORECASE,
 )
-_TIMELINE_STRUCTURAL_RE = re.compile(
-    r"\bM\d+\b|\b\d{1,2}m\b|\d{1,2}\s*分钟",
-    re.IGNORECASE,
-)
+_TIMELINE_STRUCTURAL_RE = re.compile(r"\bM\d+\b|\b\d{1,2}m\b|\d{1,2}\s*分钟")
+_COMPACT_LIQ_PREFIX_RE = re.compile(r"(?<![A-Za-z0-9_])[SL](?=\d)")
 _NUMBER_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_])([+-]?\d+(?:\.\d+)?)"
     r"\s*(%|万|亿|k|K|m|M|x|倍|bp|bps)?(?![A-Za-z0-9_])"
@@ -643,6 +641,7 @@ def _collect_pack_numbers(pack: Mapping[str, Any]) -> list[float]:
                     "facts",
                     "start_utc",
                     "end_utc",
+                    "timeline",
                     "t_utc",
                     "strength",
                     "count",
@@ -714,6 +713,50 @@ def _collect_timeline_numbers(pack: Mapping[str, Any]) -> list[float]:
     return sorted(nums)
 
 
+def _timeline_metric_availability(pack: Mapping[str, Any]) -> dict[str, bool]:
+    """Derive actual metric presence across rows inside ``pack['timeline']``."""
+    avail = {
+        "has_trade": False,
+        "has_liq": False,
+        "has_book": False,
+        "has_basis": False,
+        "has_tpos": False,
+        "has_acc": False,
+        "has_tacc": False,
+        "liq_lb_strong": False,
+    }
+    timeline = pack.get("timeline")
+    if not isinstance(timeline, Mapping):
+        return avail
+    for m in timeline.get("moments") or ():
+        if not isinstance(m, Mapping):
+            continue
+        if m.get("liq_lower_bound_strong"):
+            avail["liq_lb_strong"] = True
+        rows_iter: list[Any] = []
+        if m.get("pre_summary") is not None:
+            rows_iter.append(m["pre_summary"])
+        rows_iter.extend(m.get("rows") or ())
+        if m.get("post_summary") is not None:
+            rows_iter.append(m["post_summary"])
+        for r in rows_iter:
+            if not isinstance(r, Mapping):
+                continue
+            if r.get("vol_k") is not None or r.get("d_pct") is not None:
+                avail["has_trade"] = True
+            if r.get("liq_k") is not None:
+                avail["has_liq"] = True
+            if r.get("obi") is not None:
+                avail["has_book"] = True
+            if r.get("bas_bp") is not None:
+                avail["has_basis"] = True
+            if r.get("tpos") is not None:
+                avail["has_tpos"] = True
+            if r.get("acc") is not None:
+                avail["has_acc"] = True
+    return avail
+
+
 def _number_matches_pack(
     value: float,
     raw_num_str: str,
@@ -746,11 +789,14 @@ def _extract_unmatched_numbers(
     pack_nums: Sequence[float],
     *,
     extra_structural_re: re.Pattern[str] | None = None,
+    expand_compact_liq: bool = False,
 ) -> list[str]:
     cleaned = _TIMESTAMP_RE.sub(" ", text)
     cleaned = _STRUCTURAL_RE.sub(" ", cleaned)
     if extra_structural_re is not None:
         cleaned = extra_structural_re.sub(" ", cleaned)
+    if expand_compact_liq:
+        cleaned = _COMPACT_LIQ_PREFIX_RE.sub(" ", cleaned)
     bad: list[str] = []
     for match in _NUMBER_TOKEN_RE.finditer(cleaned):
         num_str = match.group(1)
@@ -1643,6 +1689,7 @@ def lint_report(
 
     pack_nums = _collect_pack_numbers(pack)
     timeline_nums = _collect_timeline_numbers(pack)
+    timeline_avail = _timeline_metric_availability(pack)
     pack_by_id = {str(p["id"]): p for p in pack_phases}
     gaps = pack.get("data_gaps") or {}
     agg_map = pack.get("aggregates") or {}
@@ -1698,43 +1745,53 @@ def lint_report(
                             ),
                         }
                     )
+            is_tl_loc = loc.startswith("timeline[")
             phase_id = loc.split(".", 1)[0]
-            p_pack = pack_by_id.get(phase_id)
-            loc_has_trade = (
-                _phase_has_trade(p_pack)
-                if p_pack is not None
-                else bool(gaps.get("has_trade", True))
-            )
-            loc_has_liq = (
-                _phase_has_liq(p_pack)
-                if p_pack is not None
-                else bool(gaps.get("has_liq"))
-            )
-            loc_has_book = (
-                _phase_has_book(p_pack)
-                if p_pack is not None
-                else bool(gaps.get("has_book"))
-            )
-            loc_has_basis = (
-                _phase_has_basis(p_pack)
-                if p_pack is not None
-                else bool(gaps.get("has_basis", True))
-            )
-            loc_has_tpos = (
-                _phase_has_tpos(p_pack)
-                if p_pack is not None
-                else bool(gaps.get("has_top_position_ls"))
-            )
-            loc_has_acc = (
-                _phase_has_acc(p_pack)
-                if p_pack is not None
-                else bool(gaps.get("has_account_ls"))
-            )
-            loc_has_tacc = (
-                _phase_has_tacc(p_pack)
-                if p_pack is not None
-                else bool(gaps.get("has_top_account_ls"))
-            )
+            p_pack = None if is_tl_loc else pack_by_id.get(phase_id)
+            if is_tl_loc:
+                loc_has_trade = timeline_avail["has_trade"]
+                loc_has_liq = timeline_avail["has_liq"]
+                loc_has_book = timeline_avail["has_book"]
+                loc_has_basis = timeline_avail["has_basis"]
+                loc_has_tpos = timeline_avail["has_tpos"]
+                loc_has_acc = timeline_avail["has_acc"]
+                loc_has_tacc = timeline_avail["has_tacc"]
+            else:
+                loc_has_trade = (
+                    _phase_has_trade(p_pack)
+                    if p_pack is not None
+                    else bool(gaps.get("has_trade", True))
+                )
+                loc_has_liq = (
+                    _phase_has_liq(p_pack)
+                    if p_pack is not None
+                    else bool(gaps.get("has_liq"))
+                )
+                loc_has_book = (
+                    _phase_has_book(p_pack)
+                    if p_pack is not None
+                    else bool(gaps.get("has_book"))
+                )
+                loc_has_basis = (
+                    _phase_has_basis(p_pack)
+                    if p_pack is not None
+                    else bool(gaps.get("has_basis", True))
+                )
+                loc_has_tpos = (
+                    _phase_has_tpos(p_pack)
+                    if p_pack is not None
+                    else bool(gaps.get("has_top_position_ls"))
+                )
+                loc_has_acc = (
+                    _phase_has_acc(p_pack)
+                    if p_pack is not None
+                    else bool(gaps.get("has_account_ls"))
+                )
+                loc_has_tacc = (
+                    _phase_has_tacc(p_pack)
+                    if p_pack is not None
+                    else bool(gaps.get("has_top_account_ls"))
+                )
             if not loc_has_trade and _has_metric_number_claim(
                 txt,
                 _TRADE_NUM_RE,
@@ -1825,9 +1882,13 @@ def lint_report(
                     }
                 )
             loc_liq_lb_strong = (
-                bool(p_pack.get("liq_lower_bound_strong"))
-                if p_pack is not None
-                else bool(gaps.get("liq_lower_bound_strong"))
+                timeline_avail["liq_lb_strong"]
+                if is_tl_loc
+                else (
+                    bool(p_pack.get("liq_lower_bound_strong"))
+                    if p_pack is not None
+                    else bool(gaps.get("liq_lower_bound_strong"))
+                )
             )
             if loc_liq_lb_strong:
                 for deny in _NO_LIQ_DENIAL_PHRASES:
@@ -1915,6 +1976,7 @@ def lint_report(
                     txt,
                     timeline_nums,
                     extra_structural_re=_TIMELINE_STRUCTURAL_RE,
+                    expand_compact_liq=True,
                 )
                 if unmatched_tl:
                     faults.append(
@@ -2817,19 +2879,20 @@ async def regenerate_passed_reports(
 
     async with _acquire(db) as conn:
         cohort_rows = await fetch_library_cohort_metrics(conn)
-        async with conn.transaction():
-            await conn.execute("SELECT pg_advisory_xact_lock($1)", LOCK)
-            rows = await conn.fetch(PASSED_REGEN_SQL, target_ids)
-            for row in rows:
-                cycle = dict(row)
-                cid = int(cycle["id"])
-                pack = await build_okx_report_pack(
-                    conn, cycle, library_cohort=cohort_rows, now=now_utc
-                )
-                tl_text = format_timeline_for_prompt(pack.get("timeline"))
-                tl_tokens = round(len(tl_text) / TIMELINE_CHARS_PER_TOKEN)
-                tl_count = int((pack.get("timeline") or {}).get("count") or 0)
-                if not dry_run:
+        rows = await conn.fetch(PASSED_REGEN_SQL, target_ids)
+        for row in rows:
+            cycle = dict(row)
+            cid = int(cycle["id"])
+            # Build v5 pack outside any write lock or open transaction (P0-3).
+            pack = await build_okx_report_pack(
+                conn, cycle, library_cohort=cohort_rows, now=now_utc
+            )
+            tl_text = format_timeline_for_prompt(pack.get("timeline"))
+            tl_tokens = round(len(tl_text) / TIMELINE_CHARS_PER_TOKEN)
+            tl_count = int((pack.get("timeline") or {}).get("count") or 0)
+            if not dry_run:
+                async with conn.transaction():
+                    await conn.execute("SELECT pg_advisory_xact_lock($1)", LOCK)
                     updated = await conn.fetchrow(
                         """
                         UPDATE okxlib.library_cycle_reports
@@ -2838,10 +2901,12 @@ async def regenerate_passed_reports(
                             pack = $2::jsonb,
                             prompt_version = $3,
                             attempts = 0,
+                            rewrite_count = 0,
                             claimed_until = NULL,
                             claim_token = NULL,
                             audit = NULL,
                             lead_note = NULL,
+                            auditor_model = NULL,
                             next_at = $4,
                             last_cycle_start_at = $5,
                             last_cycle_extreme_at = $6,
@@ -2873,18 +2938,18 @@ async def regenerate_passed_reports(
                         ),
                         str(cycle["status"]),
                     )
-                    if updated is None:
-                        continue
-                requeued.append(cid)
-                details.append(
-                    {
-                        "cycle_id": cid,
-                        "symbol": str(cycle["symbol"]),
-                        "pack_version": int(pack.get("pack_version") or PACK_VERSION),
-                        "timeline_moments": tl_count,
-                        "timeline_tokens_est": tl_tokens,
-                    }
-                )
+                if updated is None:
+                    continue
+            requeued.append(cid)
+            details.append(
+                {
+                    "cycle_id": cid,
+                    "symbol": str(cycle["symbol"]),
+                    "pack_version": int(pack.get("pack_version") or PACK_VERSION),
+                    "timeline_moments": tl_count,
+                    "timeline_tokens_est": tl_tokens,
+                }
+            )
 
     requeued_set = set(requeued)
     skipped = (
@@ -3094,8 +3159,8 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         metavar="IDS",
         help=(
-            "comma-separated passed cycle IDs (or 'all') to rebuild v5 packs "
-            "and re-queue as pending"
+            "comma-separated passed cycle IDs (or 'all'; prefer small batches) "
+            "to rebuild v5 packs and re-queue as pending"
         ),
     )
     parser.add_argument(

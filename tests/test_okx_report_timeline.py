@@ -337,9 +337,12 @@ def test_window_shape_11_columns_5m_ls_dash_tpos_and_liq_cutoffs():
                 long_liq_usd=3_200.0 if off == 2 else 0.0,
             )
         )
-    # Inject a lookahead oi_time and an INVALID trade_status to verify gating
+    # Inject lookahead oi_time, INVALID trade_status, and ZERO with None vol/delta
     minute_rows[15 + 3]["oi_time"] = t_mom + 5 * MINUTE  # > t + 1m
     minute_rows[15 + 4]["trade_status"] = "INVALID"
+    minute_rows[15 + 5]["trade_status"] = "ZERO"
+    minute_rows[15 + 5]["volume_usd"] = None
+    minute_rows[15 + 5]["delta_usd"] = None
 
     atoms = [
         Atom(
@@ -382,10 +385,12 @@ def test_window_shape_11_columns_5m_ls_dash_tpos_and_liq_cutoffs():
     non_null_tpos = [r for r in mom["rows"] if r["tpos"] is not None]
     assert len(non_null_tpos) == len(non_null_acc)
 
-    # Gating checks: off=+3 had lookahead oi_time, off=+4 had INVALID trade_status
+    # Gating checks: off=+3 lookahead oi_time, off=+4 INVALID, off=+5 ZERO coalesce
     assert mom["rows"][5 + 3]["oi_c"] is None
     assert mom["rows"][5 + 4]["vol_k"] is None
     assert mom["rows"][5 + 4]["d_pct"] is None
+    assert mom["rows"][5 + 5]["vol_k"] == 0.0
+    assert mom["rows"][5 + 5]["d_pct"] == 0.0
 
     prompt_txt = pack_mod.format_pack_for_prompt(pack)
     assert "## 逐分钟时间线" in prompt_txt
@@ -482,10 +487,36 @@ def test_timeline_prompt_token_cap_under_8k_for_max_16_moments():
         minute_rows=minute_rows,
         atoms=atoms,
     )
-    assert pack["timeline"]["count"] == 16
-    tl_text = pack_mod.format_timeline_for_prompt(pack["timeline"])
+    # P1 #10: TIMELINE_CHARS_PER_TOKEN = 1.6 (12,800 chars), trimmed 1:1 in pack
+    assert pack_mod.TIMELINE_CHARS_PER_TOKEN == 1.6
+    tl = pack["timeline"]
+    assert 12 <= tl["count"] <= 16
+    assert tl["count"] == len(tl["moments"])
+    assert sum(tl["phase_counts"].values()) == tl["count"]
+    assert [m["id"] for m in tl["moments"]] == [
+        f"M{i}" for i in range(1, tl["count"] + 1)
+    ]
+    tl_text = pack_mod.format_timeline_for_prompt(tl)
     tokens_est = len(tl_text) / pack_mod.TIMELINE_CHARS_PER_TOKEN
     assert tokens_est <= 8000, f"timeline token estimate {tokens_est:.0f} > 8000"
+    assert len(tl_text) <= pack_mod.TIMELINE_MAX_CHARS
+
+    # Verify dropped weakest moment's unique number is excluded from timeline numbers
+    weak_idx = len(offsets_from_start) - 1
+    weak_center = t_start + offsets_from_start[weak_idx] * MINUTE
+    for row in minute_rows:
+        if abs((row["time"] - weak_center).total_seconds()) <= 900:
+            row["volume_usd"] = 777_700.0
+    pack_trim = pack_mod.build_okx_report_pack_from_rows(
+        cycle,
+        hourly,
+        has_1m=True,
+        now=t_start + 40 * HOUR,
+        minute_rows=minute_rows,
+        atoms=atoms,
+    )
+    if pack_trim["timeline"]["count"] < 16:
+        assert 777.7 not in rep_mod._collect_timeline_numbers(pack_trim)
 
 
 def test_timeline_report_schema_lint_and_markdown_rendering():
@@ -506,7 +537,7 @@ def test_timeline_report_schema_lint_and_markdown_rendering():
             delta_usd=45_700.0,
             oi_usd=18_208_750.0,  # oi_coin = 12.5M
             funding_rate=-0.00125,  # -12.5bp = -0.125%
-            basis_bps=-6.4,
+            basis_bps=-63.4,
             obi=0.33,
             short_liq_usd=18_600.0 if off == 0 else 0.0,
         )
@@ -522,16 +553,46 @@ def test_timeline_report_schema_lint_and_markdown_rendering():
         atoms=atoms,
     )
 
-    # Valid timeline citing timeline-block numbers (incl. fr_bp in % and '2 分钟后')
+    # Valid timeline citing timeline-block numbers (incl. fr_bp in %, M1, 5m, S18.6)
     rep = _valid_base_report(pack)
     rep["timeline"] = [
-        "12-15 11:20 主动净买 +50%（成交 91.4k）先行放量，2 分钟后空爆 18.6k 跟进，"
-        "费率 -0.125%、基差 -6.4bp。",
+        "M1 12-15 11:20 前 5m 主动净买 +50%（成交 91.4k），2 分钟后空爆 S18.6 跟进，"
+        "费率 -0.125%、基差 -63.4bp。",
     ]
     assert rep_mod.lint_report(pack, rep) == []
     md = rep_mod.render_report_markdown(pack, rep)
     assert "## 逐分钟时间线：谁先动、谁跟进" in md
     assert "主动净买 +50%" in md
+
+    # P0 #2: uppercase 99M is NOT stripped by _TIMELINE_STRUCTURAL_RE
+    rep_99m = _valid_base_report(pack)
+    rep_99m["timeline"] = ["12-15 11:20 成交 91.4k，持仓暴涨至 99M。"]
+    faults_99m = rep_mod.lint_report(pack, rep_99m)
+    assert any(
+        f["category"] == "number_mismatch" and f["location"] == "timeline[0]"
+        for f in faults_99m
+    )
+
+    # P2 #2: compact S999.9 / L888.8 without spaces is checked against timeline_nums
+    rep_sl = _valid_base_report(pack)
+    rep_sl["timeline"] = ["12-15 11:20 成交 91.4k，强平 S999.9/L888.8 涌出。"]
+    faults_sl = rep_mod.lint_report(pack, rep_sl)
+    assert any(
+        f["category"] == "number_mismatch" and f["location"] == "timeline[0]"
+        for f in faults_sl
+    )
+
+    # P1 #9: timeline-only numbers do NOT leak into pack_nums for one_liner/phases
+    assert -63.4 in rep_mod._collect_timeline_numbers(pack)
+    assert -63.4 not in rep_mod._collect_pack_numbers(pack)
+    rep_leak = _valid_base_report(pack)
+    rep_leak["timeline"] = ["12-15 11:20 成交 91.4k，基差 -63.4bp。"]
+    rep_leak["phases"][0]["driver"] += " 基差 -63.4bp。"
+    faults_leak = rep_mod.lint_report(pack, rep_leak)
+    assert any(
+        f["category"] == "number_mismatch" and f["location"] == "P1.driver"
+        for f in faults_leak
+    )
 
     # Missing timeline or empty [] when pack has moments -> fails
     rep_missing = _valid_base_report(pack)
@@ -607,7 +668,7 @@ def test_real_compute_atoms_integration_with_pack_builder():
 
 
 def test_cli_regen_passed_and_requeue_flow():
-    """--regen-passed rebuilds v5 packs and transitions passed -> pending."""
+    """--regen-passed builds packs outside lock, commits per-cycle, resets counters."""
     args_ids = rep_mod.arguments(["--regen-passed", "11,12"])
     assert rep_mod.parse_cycle_ids(args_ids.regen_passed) == [11, 12]
     assert args_ids.dry_run is False
@@ -616,61 +677,224 @@ def test_cli_regen_passed_and_requeue_flow():
     assert args_dry.dry_run is True
 
     t_start = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
-    cycle, hourly = _make_cycle_and_hourly(t_start, rise_h=6, fall_h=6)
+    cycle1, hourly = _make_cycle_and_hourly(t_start, rise_h=6, fall_h=6)
+    cycle2 = {**cycle1, "id": 78, "symbol": "TEST2-USDT-SWAP"}
+    events: list[str] = []
+    update_sqls: list[str] = []
     updates: list[tuple[Any, ...]] = []
 
     class _FakeTx:
         async def __aenter__(self):
+            events.append("tx_begin")
             return self
 
         async def __aexit__(self, *_a):
+            events.append("tx_end")
             return None
 
     class _FakeConn:
         def transaction(self):
             return _FakeTx()
 
-        async def execute(self, _sql: str, *_args):
+        async def execute(self, sql: str, *_args):
+            if "pg_advisory_xact_lock" in sql:
+                events.append("lock")
             return None
 
         async def fetch(self, sql: str, *args):
             if "WITH reviewed AS" in sql:
+                events.append("cohort")
                 return []
             if "WHERE r.status = 'passed'" in sql:
-                return [{**cycle, "report_id": 5, "report_version": 2}]
+                events.append("list_passed")
+                return [
+                    {**cycle1, "report_id": 5, "report_version": 2},
+                    {**cycle2, "report_id": 6, "report_version": 3},
+                ]
             if "FROM public.market_features_1m" in sql and "GROUP BY" in sql:
+                events.append("pack_1m_agg")
                 return hourly
             if "FROM public.market_features_1m" in sql:
+                events.append("pack_1m_tl")
                 return []
             return []
 
         async def fetchrow(self, sql: str, *args):
             if "UPDATE okxlib.library_cycle_reports" in sql:
+                events.append("update")
+                update_sqls.append(sql)
                 updates.append(args)
                 return {"cycle_id": args[0]}
             return None
 
-    # Dry-run: no UPDATE executed
+    # P0 #3: Dry-run acquires NO lock, opens NO transaction, executes NO UPDATE
     res_dry = asyncio.run(
         rep_mod.regenerate_passed_reports(
-            _FakeConn(), cycle_ids=[77, 88], dry_run=True, now=t_start + 24 * HOUR
+            _FakeConn(), cycle_ids=[77, 78, 88], dry_run=True, now=t_start + 24 * HOUR
         )
     )
     assert res_dry["dry_run"] is True
-    assert res_dry["requeued"] == [77]
+    assert res_dry["requeued"] == [77, 78]
     assert res_dry["skipped"] == [88]
     assert res_dry["details"][0]["pack_version"] == 5
     assert updates == []
+    assert "tx_begin" not in events
+    assert "lock" not in events
 
-    # Real run: UPDATE sets status='pending', version+1, prompt_version v5
+    # P0 #3 + P1 #13: Real run builds each pack outside lock, commits per cycle,
+    # and resets rewrite_count = 0 and auditor_model = NULL
+    events.clear()
     res_real = asyncio.run(
         rep_mod.regenerate_passed_reports(
-            _FakeConn(), cycle_ids=[77, 88], dry_run=False, now=t_start + 24 * HOUR
+            _FakeConn(), cycle_ids=[77, 78, 88], dry_run=False, now=t_start + 24 * HOUR
         )
     )
     assert res_real["dry_run"] is False
-    assert res_real["requeued"] == [77]
+    assert res_real["requeued"] == [77, 78]
     assert res_real["skipped"] == [88]
-    assert len(updates) == 1
+    assert len(updates) == 2
     assert updates[0][0] == 77
+    assert updates[1][0] == 78
     assert updates[0][2] == rep_mod.REPORT_PROMPT_VERSION
+    assert all(
+        "rewrite_count = 0" in s and "auditor_model = NULL" in s for s in update_sqls
+    )
+    # Verify per-cycle short transaction: pack reads happen strictly outside tx/lock
+    tx_depth = 0
+    for ev in events:
+        if ev == "tx_begin":
+            tx_depth += 1
+        elif ev == "tx_end":
+            tx_depth -= 1
+        elif ev in ("pack_1m_agg", "pack_1m_tl"):
+            assert tx_depth == 0, f"{ev} ran inside locked transaction: {events}"
+    assert events.count("tx_begin") == 2
+    assert events.count("lock") == 2
+
+
+def test_review_p1_11_date_gates_downtime_and_p1_12_timeline_availability():
+    """Verify BOOK/LIQ/DOWNTIME gates in _extract_minute_row and timeline-only lint."""
+    # P1 #11a: Pre-LIQ_START (Nov 4) & pre-BOOK_START (Nov 7) suppress liq & obi
+    t_nov4 = datetime(2026, 11, 4, 12, 0, tzinfo=UTC)
+    row_nov4 = pack_mod._extract_minute_row(
+        _make_minute_row(t_nov4, obi=0.45, short_liq_usd=10_000.0),
+        oi_div=1e6,
+        price_digits=4,
+    )
+    assert row_nov4 is not None
+    assert row_nov4["obi"] is None
+    assert row_nov4["liq_k"] is None
+
+    t_nov7 = datetime(2026, 11, 7, 12, 0, tzinfo=UTC)
+    row_nov7 = pack_mod._extract_minute_row(
+        _make_minute_row(t_nov7, obi=0.45, short_liq_usd=10_000.0),
+        oi_div=1e6,
+        price_digits=4,
+    )
+    assert row_nov7 is not None
+    assert row_nov7["obi"] is None
+    assert row_nov7["liq_k"] == 10.0
+
+    # P1 #11b: Downtime rows (11-12 09:35..11-14 03:36 UTC) are excluded from windows
+    t_dt_start = datetime(2026, 11, 12, 0, 0, tzinfo=UTC)
+    cycle_dt, hourly_dt = _make_cycle_and_hourly(t_dt_start, rise_h=12, fall_h=12)
+    t_edge = datetime(2026, 11, 12, 9, 32, tzinfo=UTC)
+    mrows_dt = [_make_minute_row(t_edge + off * MINUTE) for off in range(-15, 16)]
+    atoms_dt = [
+        Atom("TEST-USDT-SWAP", t_edge, "VOL_SURGE_15M", "volume", 0, 8.0, True, {})
+    ]
+    pack_dt = pack_mod.build_okx_report_pack_from_rows(
+        cycle_dt,
+        hourly_dt,
+        has_1m=True,
+        now=t_dt_start + 30 * HOUR,
+        minute_rows=mrows_dt,
+        atoms=atoms_dt,
+    )
+    mom_dt = pack_dt["timeline"]["moments"][0]
+    # 09:35 UTC onward must be absent (only -5..+2 -> 09:27..09:34 = 8 rows)
+    assert len(mom_dt["rows"]) == 8
+    assert mom_dt["post_summary"] is None
+
+    # P1 #12: On 12-01..12-12 cycles, hourly_seed gives gaps.has_top_position_ls=True,
+    # while timeline has tpos=None -> citing 大户持仓比 in timeline[0] must fail!
+    t_dec10 = datetime(2026, 12, 10, 0, 0, tzinfo=UTC)
+    cycle_10, hourly_10 = _make_cycle_and_hourly(t_dec10, rise_h=8, fall_h=8)
+    for h in hourly_10:
+        h["top_position_ls_source"] = "hourly_seed"
+    t_m10 = t_dec10 + 3 * HOUR
+    mrows_10 = [
+        _make_minute_row(t_m10 + off * MINUTE, price=1.2345, volume_usd=85_200.0)
+        for off in range(-15, 16)
+    ]
+    atoms_10 = [
+        Atom("TEST-USDT-SWAP", t_m10, "VOL_SURGE_15M", "volume", 0, 8.0, True, {})
+    ]
+    pack_10 = pack_mod.build_okx_report_pack_from_rows(
+        cycle_10,
+        hourly_10,
+        has_1m=True,
+        now=t_dec10 + 20 * HOUR,
+        minute_rows=mrows_10,
+        atoms=atoms_10,
+    )
+    assert pack_10["data_gaps"]["has_top_position_ls"] is True
+    assert rep_mod._timeline_metric_availability(pack_10)["has_tpos"] is False
+    rep_10 = _valid_base_report(pack_10)
+    rep_10["data_gaps_note"] = "大户持仓比来自小时补种，无现货数据，爆仓仅为下限。"
+    # 1.2345 matches timeline px, so only timeline-level missing_metric_claim catches it
+    rep_10["timeline"] = ["12-10 11:00 大户持仓比 1.2345 同步走强，成交 85.2k。"]
+    faults_10 = rep_mod.lint_report(pack_10, rep_10)
+    assert any(
+        f["category"] == "missing_metric_claim" and f["location"] == "timeline[0]"
+        for f in faults_10
+    )
+
+
+def test_select_timeline_moments_caps_repeated_funding_atoms_per_phase():
+    """Repeated high-strength funding atoms cannot crowd out flow/OI/book in a phase."""
+    t_start = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
+    t_top = t_start + 12 * HOUR
+    t_end = t_top + 12 * HOUR
+
+    atoms: list[Atom] = []
+    # 8 extreme funding atoms (strength 20..27) spaced 30m apart during rise
+    for i in range(8):
+        atoms.append(
+            Atom(
+                "TEST-USDT-SWAP",
+                t_start + (30 + i * 30) * MINUTE,
+                "FUND_NEG_EXTREME",
+                "funding",
+                -1,
+                20.0 + i,
+                True,
+                {},
+            )
+        )
+    # 5 lower-strength diverse flow/OI/book/liq atoms during rise
+    diverse = [
+        (45, "TAKER_BUY_15M", "taker", 5.0),
+        (105, "VOL_SURGE_15M", "volume", 4.8),
+        (165, "OI_BUILD_15M", "oi", 4.6),
+        (225, "OBI_BID_15M", "book", 4.4),
+        (285, "SHORT_LIQ_BURST_15M", "liq", 4.2),
+    ]
+    for off, name, fam, st in diverse:
+        atoms.append(
+            Atom("TEST-USDT-SWAP", t_start + off * MINUTE, name, fam, 1, st, True, {})
+        )
+
+    chosen = pack_mod.select_timeline_moments(
+        atoms, start_at=t_start, top_at=t_top, end_at=t_end
+    )
+    rise_chosen = [m for m in chosen if m["phase"] == "rise"]
+    fund_in_rise = [m for m in rise_chosen if m["primary_atom"] == "FUND_NEG_EXTREME"]
+    other_in_rise = {
+        m["primary_atom"]
+        for m in rise_chosen
+        if m["primary_atom"] != "FUND_NEG_EXTREME"
+    }
+    assert len(fund_in_rise) == 1
+    assert other_in_rise == {name for _, name, _, _ in diverse}
+

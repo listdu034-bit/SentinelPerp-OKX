@@ -76,8 +76,10 @@ TIMELINE_MERGE_SECONDS = 10 * 60
 TIMELINE_FINE_PAD_MIN = 5
 TIMELINE_COARSE_PAD_MIN = 15
 TIMELINE_TOKEN_BUDGET = 8000
-TIMELINE_CHARS_PER_TOKEN = 2.5
+TIMELINE_CHARS_PER_TOKEN = 1.6
 TIMELINE_MAX_CHARS = int(TIMELINE_TOKEN_BUDGET * TIMELINE_CHARS_PER_TOKEN)
+TIMELINE_MAX_SAME_ATOM_PER_PHASE = 1
+TIMELINE_MAX_SAME_ATOM_BACKFILL = 2
 TIMELINE_PHASE_QUOTAS: tuple[tuple[str, int, int], ...] = (
     ("pre_start", 2, 2),
     ("rise", 5, 6),
@@ -590,14 +592,24 @@ def _extract_minute_row(
     if raw_time is None:
         return None
     t = _minute_floor(raw_time)
+    if OKX_DOWNTIME_START_UTC <= t < OKX_DOWNTIME_END_UTC:
+        return None
     t_end = t + MINUTE
     raw_px = _finite_pos(raw.get("price_close"))
     px = round(raw_px, price_digits) if raw_px is not None else None
 
     trade_status = str(raw.get("trade_status") or "")
-    trade_ok = trade_status in ("VALID", "ZERO")
-    vol_usd = _finite_nonneg(raw.get("volume_usd")) if trade_ok else None
-    delta_usd = _finite(raw.get("delta_usd")) if trade_ok else None
+    if trade_status == "VALID":
+        vol_usd = _finite_nonneg(raw.get("volume_usd"))
+        delta_usd = _finite(raw.get("delta_usd"))
+    elif trade_status == "ZERO":
+        v_raw = _finite_nonneg(raw.get("volume_usd"))
+        d_raw = _finite(raw.get("delta_usd"))
+        vol_usd = v_raw if v_raw is not None else 0.0
+        delta_usd = d_raw if d_raw is not None else 0.0
+    else:
+        vol_usd = None
+        delta_usd = None
     vol_k = round(vol_usd / 1e3, 1) if vol_usd is not None else None
     if vol_usd is not None and vol_usd > 0 and delta_usd is not None:
         d_pct: float | None = round(delta_usd / vol_usd * 100.0, 1)
@@ -652,12 +664,17 @@ def _extract_minute_row(
 
     book_time_raw = raw.get("book_time")
     book_time = _as_utc(book_time_raw) if book_time_raw is not None else None
-    obi_ok = str(raw.get("obi_10bps_status") or "") == "VALID" and (
-        book_time is None or book_time <= t_end
+    obi_ok = (
+        t >= OKX_BOOK_START
+        and str(raw.get("obi_10bps_status") or "") == "VALID"
+        and (book_time is None or book_time <= t_end)
     )
     obi = _round_opt(_finite(raw.get("obi_10bps")), 2) if obi_ok else None
 
-    liq_ok = str(raw.get("liq_status") or "") in ("OBSERVED", "NONE_OBSERVED")
+    liq_ok = t >= OKX_LIQ_START and str(raw.get("liq_status") or "") in (
+        "OBSERVED",
+        "NONE_OBSERVED",
+    )
     if liq_ok:
         lliq_usd: float | None = _finite_nonneg(raw.get("long_liq_usd")) or 0.0
         sliq_usd: float | None = _finite_nonneg(raw.get("short_liq_usd")) or 0.0
@@ -888,6 +905,7 @@ def select_timeline_moments(
 
     selected: list[dict[str, Any]] = []
     phase_counts = {phase: 0 for phase, _, _ in TIMELINE_PHASE_QUOTAS}
+    atom_phase_counts: dict[tuple[str, str], int] = {}
 
     def _far_enough(cand_t: datetime) -> bool:
         return all(
@@ -895,14 +913,26 @@ def select_timeline_moments(
             for chosen in selected
         )
 
+    def _within_atom_cap(cl: Mapping[str, Any], *, backfill: bool = False) -> bool:
+        key = (str(cl["phase"]), str(cl["primary_atom"]))
+        cur = atom_phase_counts.get(key, 0)
+        if not backfill or str(cl.get("family")) == "funding":
+            return cur < TIMELINE_MAX_SAME_ATOM_PER_PHASE
+        return cur < TIMELINE_MAX_SAME_ATOM_BACKFILL
+
+    def _record_pick(cl: dict[str, Any]) -> None:
+        selected.append(cl)
+        phase_counts[cl["phase"]] += 1
+        key = (str(cl["phase"]), str(cl["primary_atom"]))
+        atom_phase_counts[key] = atom_phase_counts.get(key, 0) + 1
+
     def _pick_phase(phase: str, limit: int) -> None:
         for cl in clusters_by_phase.get(phase, ()):
             if len(selected) >= max_moments or phase_counts[phase] >= limit:
                 break
-            if cl in selected or not _far_enough(cl["t"]):
+            if cl in selected or not _far_enough(cl["t"]) or not _within_atom_cap(cl):
                 continue
-            selected.append(cl)
-            phase_counts[phase] += 1
+            _record_pick(cl)
 
     # Pass 1: base quotas (2 pre_start, 5 rise, 3 top, 3 fall -> 13)
     for phase, base_q, _ in TIMELINE_PHASE_QUOTAS:
@@ -924,9 +954,8 @@ def select_timeline_moments(
         for cl in remaining:
             if len(selected) >= max_moments:
                 break
-            if _far_enough(cl["t"]):
-                selected.append(cl)
-                phase_counts[cl["phase"]] += 1
+            if _far_enough(cl["t"]) and _within_atom_cap(cl, backfill=True):
+                _record_pick(cl)
 
     selected.sort(key=lambda x: x["t"])
     return selected
@@ -1085,6 +1114,20 @@ def build_timeline_block(
                 "post_summary": post_summary,
             }
         )
+
+    # Trim lowest-strength moments here so pack['timeline'] matches rendered prompt 1:1
+    if len(moments) > 1:
+        while (
+            len(moments) > 1
+            and len(_render_timeline_items(moments, oi_unit)) > TIMELINE_MAX_CHARS
+        ):
+            weakest = min(moments, key=lambda m: float(m.get("strength") or 0.0))
+            moments.remove(weakest)
+        for new_idx, m in enumerate(moments, start=1):
+            m["id"] = f"M{new_idx}"
+        phase_counts = {p: 0 for p, _, _ in TIMELINE_PHASE_QUOTAS}
+        for m in moments:
+            phase_counts[m["phase"]] = phase_counts.get(m["phase"], 0) + 1
 
     return {
         "columns": list(TIMELINE_COLUMNS),
@@ -3093,6 +3136,35 @@ def _fmt_tl_row(row: Mapping[str, Any]) -> str:
     )
 
 
+def _render_timeline_items(
+    items: Sequence[Mapping[str, Any]],
+    unit: str,
+) -> str:
+    header = [
+        f"## 逐分钟时间线（关键时刻 ±15 分钟，共 {len(items)} 个）",
+        (
+            f"列：t|px|vol_k|d_pct|oi_c({unit or '个'})|acc|tpos|"
+            "fr_bp|bas_bp|obi|liq_k(S空/L多,$k下限;5m未变印-)"
+        ),
+    ]
+    blocks: list[str] = list(header)
+    for m in items:
+        phase_key = str(m.get("phase"))
+        phase_zh = TIMELINE_PHASE_LABELS_ZH.get(phase_key, phase_key)
+        atoms_s = ",".join(str(a) for a in (m.get("atoms") or ())[:3])
+        lb = " [liq_lower_bound_strong]" if m.get("liq_lower_bound_strong") else ""
+        blocks.append(f"### {m['id']} [{phase_zh}] {m['t_bj']} ({atoms_s}){lb}")
+        pre = m.get("pre_summary")
+        if isinstance(pre, Mapping):
+            blocks.append(_fmt_tl_row(pre))
+        for r in m.get("rows") or ():
+            blocks.append(_fmt_tl_row(r))
+        post = m.get("post_summary")
+        if isinstance(post, Mapping):
+            blocks.append(_fmt_tl_row(post))
+    return "\n".join(blocks)
+
+
 def format_timeline_for_prompt(
     timeline: Mapping[str, Any] | None,
     *,
@@ -3106,41 +3178,16 @@ def format_timeline_for_prompt(
         return ""
     unit = str(timeline.get("oi_coin_unit") or "")
 
-    def _render(items: Sequence[Mapping[str, Any]]) -> str:
-        header = [
-            f"## 逐分钟时间线（关键时刻 ±15 分钟，共 {len(items)} 个）",
-            (
-                f"列：t|px|vol_k|d_pct|oi_c({unit or '个'})|acc|tpos|"
-                "fr_bp|bas_bp|obi|liq_k(S空/L多,$k下限;5m未变印-)"
-            ),
-        ]
-        blocks: list[str] = list(header)
-        for m in items:
-            phase_key = str(m.get("phase"))
-            phase_zh = TIMELINE_PHASE_LABELS_ZH.get(phase_key, phase_key)
-            atoms_s = ",".join(str(a) for a in (m.get("atoms") or ())[:3])
-            lb = " [liq_lower_bound_strong]" if m.get("liq_lower_bound_strong") else ""
-            blocks.append(f"### {m['id']} [{phase_zh}] {m['t_bj']} ({atoms_s}){lb}")
-            pre = m.get("pre_summary")
-            if isinstance(pre, Mapping):
-                blocks.append(_fmt_tl_row(pre))
-            for r in m.get("rows") or ():
-                blocks.append(_fmt_tl_row(r))
-            post = m.get("post_summary")
-            if isinstance(post, Mapping):
-                blocks.append(_fmt_tl_row(post))
-        return "\n".join(blocks)
-
-    rendered = _render(moments)
+    rendered = _render_timeline_items(moments, unit)
     if len(rendered) <= max_chars:
         return rendered
 
-    # Safety trim: drop lowest-strength moments while keeping chronological order.
+    # Safety trim when caller supplies a tighter max_chars than TIMELINE_MAX_CHARS.
     ranked = list(moments)
     while len(ranked) > 1 and len(rendered) > max_chars:
         weakest = min(ranked, key=lambda m: float(m.get("strength") or 0.0))
         ranked.remove(weakest)
-        rendered = _render(ranked)
+        rendered = _render_timeline_items(ranked, unit)
     return rendered
 
 
