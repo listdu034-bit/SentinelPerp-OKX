@@ -355,3 +355,69 @@ def test_status_gates_source_time_cooldown_gap_reset_downtime_and_ls_edge():
     ]
     assert len(pre_atoms) == 1
     assert pre_atoms[0].values["liq_lower_bound_strong"] == 1.0
+
+
+def test_review_p2_sorted_guard_taker_pairing_and_liq_side_and_start_gate():
+    """Verify unsorted/dup raises, paired taker denom, liq side >0 & OKX_LIQ_START."""
+    t0 = datetime(2026, 12, 14, 0, 0, tzinfo=UTC)
+
+    # 1) Unsorted and duplicate timestamps MUST raise ValueError
+    dup_rows = [_row(t0), _row(t0)]
+    raised_dup = False
+    try:
+        oa.compute_atoms("SOL-USDT-SWAP", dup_rows)
+    except ValueError:
+        raised_dup = True
+    assert raised_dup
+
+    unsorted_rows = [_row(t0 + MINUTE), _row(t0)]
+    raised_unsorted = False
+    try:
+        oa.compute_atoms("SOL-USDT-SWAP", unsorted_rows)
+    except ValueError:
+        raised_unsorted = True
+    assert raised_unsorted
+
+    # 2) Taker pairing: VALID minute with volume_usd but delta_usd=None must NOT
+    #    dilute taker_vol_15 denominator for TAKER_BUY_15M
+    n_base = oa.MIN_HISTORY_1M + 30
+    rows = _baseline_rows(t0, n_base + 30)
+    # 14 paired minutes with +20% delta/vol (+2000 / 10000), plus 1 VALID minute with
+    # huge 500_000 volume_usd and delta_usd=None:
+    # - unpaired denom would give 28_000 / 640_000 = 4.4% (< 15%, missed!)
+    # - paired denom gives 28_000 / 140_000 = 20.0% (>= 15%, triggers!)
+    for j in range(n_base + 5, n_base + 19):
+        rows[j]["volume_usd"] = 10_000.0
+        rows[j]["delta_usd"] = 2_000.0
+    rows[n_base + 19]["volume_usd"] = 500_000.0
+    rows[n_base + 19]["delta_usd"] = None
+    t_atoms = [
+        a
+        for a in oa.compute_atoms("SOL-USDT-SWAP", rows)
+        if a.name == "TAKER_BUY_15M" and a.t == rows[n_base + 19]["time"]
+    ]
+    assert len(t_atoms) == 1
+    assert abs((t_atoms[0].values["d_pct_15m"] or 0.0) - 0.20) < 1e-6
+
+    # 3) Liquidation: pre-OKX_LIQ_START (2026-11-04) emits NO liq atoms
+    early_rows = _baseline_rows(datetime(2026, 11, 4, 0, 0, tzinfo=UTC), 30)
+    early_rows[25]["liq_status"] = "OBSERVED"
+    early_rows[25]["short_liq_usd"] = 50_000.0
+    assert not any(
+        a.family == "liq" for a in oa.compute_atoms("SOL-USDT-SWAP", early_rows)
+    )
+
+    # 4) Long-only liq minute 12m after a short burst (past 10m cooldown, still inside
+    #    15m rolling window) MUST NOT re-trigger SHORT_LIQ_BURST_15M!
+    liq_rows = _baseline_rows(datetime(2026, 12, 10, 0, 0, tzinfo=UTC), 45)
+    liq_rows[20]["liq_status"] = "OBSERVED"
+    liq_rows[20]["short_liq_usd"] = 30_000.0
+    liq_rows[20]["long_liq_usd"] = 0.0
+    liq_rows[32]["liq_status"] = "OBSERVED"
+    liq_rows[32]["short_liq_usd"] = 0.0
+    liq_rows[32]["long_liq_usd"] = 30_000.0
+    liq_atoms = oa.compute_atoms("SOL-USDT-SWAP", liq_rows)
+    short_hits = [a.t for a in liq_atoms if a.name == "SHORT_LIQ_BURST_15M"]
+    long_hits = [a.t for a in liq_atoms if a.name == "LONG_LIQ_BURST_15M"]
+    assert short_hits == [liq_rows[20]["time"]]
+    assert long_hits == [liq_rows[32]["time"]]
