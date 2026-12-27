@@ -1,0 +1,9 @@
+2026-12-27T04:14:54Z START select
+2026-12-27T04:14:54Z END select exit=0 elapsed_ms=35
+2026-12-27T04:15:37Z START start
+2026-12-27T04:16:11Z END start exit=0 elapsed_ms=33958
+2026-12-27T04:16:11Z START initialize
+2026-12-27T04:16:20Z END initialize exit=0 elapsed_ms=9371
+2026-12-27T04:17:10Z START suite-full
+2026-12-27T04:23:19Z START cleanup
+2026-12-27T04:23:20Z END cleanup exit=0 elapsed_ms=932
