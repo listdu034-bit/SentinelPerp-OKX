@@ -912,9 +912,7 @@ def compute_atoms(
         fr_stat = _opt_str(raw.get("funding_status"))
         fr_time = _opt_utc(raw.get("funding_time"))
         fr_now = _finite(raw.get("funding_rate"))
-        fr_valid = (
-            fr_stat == "VALID" and fr_now is not None and _src_ok(fr_time, end_t)
-        )
+        fr_valid = fr_stat == "VALID" and fr_now is not None and _src_ok(fr_time, end_t)
         if fr_valid and fr_now is not None:
             fr_map[t] = fr_now
             fr_ord.append(t)
@@ -931,15 +929,15 @@ def compute_atoms(
             neg_hit = fr_now <= -0.0005 or (
                 fr_diff60 is not None and fr_diff60 <= -0.0003
             )
-            pos_hit = fr_now >= 0.0005 or (
-                fr_diff60 is not None and fr_diff60 >= 0.0003
-            )
+            pos_hit = fr_now >= 0.0005 or (fr_diff60 is not None and fr_diff60 >= 0.0003)
             if neg_hit:
                 st_neg = max(
                     abs(fr_now) / 0.0005 if fr_now <= -0.0005 else 0.0,
-                    abs(fr_diff60) / 0.0003
-                    if (fr_diff60 is not None and fr_diff60 <= -0.0003)
-                    else 0.0,
+                    (
+                        abs(fr_diff60) / 0.0003
+                        if (fr_diff60 is not None and fr_diff60 <= -0.0003)
+                        else 0.0
+                    ),
                 )
                 _emit(
                     t,
@@ -950,9 +948,11 @@ def compute_atoms(
             if pos_hit:
                 st_pos = max(
                     fr_now / 0.0005 if fr_now >= 0.0005 else 0.0,
-                    fr_diff60 / 0.0003
-                    if (fr_diff60 is not None and fr_diff60 >= 0.0003)
-                    else 0.0,
+                    (
+                        fr_diff60 / 0.0003
+                        if (fr_diff60 is not None and fr_diff60 >= 0.0003)
+                        else 0.0
+                    ),
                 )
                 _emit(
                     t,
