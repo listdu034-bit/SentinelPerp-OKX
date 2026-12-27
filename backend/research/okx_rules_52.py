@@ -695,10 +695,7 @@ def compute_features_for_symbol(
 
         # Volume multiple vol_x = vol_1h / mean(vol_1h over t-7d..t-1h)
         vol_x: float | None = None
-        if (
-            bar.trade_minutes >= MIN_HOUR_VALID_MINUTES
-            and bar.volume_usd is not None
-        ):
+        if bar.trade_minutes >= MIN_HOUR_VALID_MINUTES and bar.volume_usd is not None:
             w_prior_7d = _window_bars(by_hour, h - HOUR, VOL_LOOKBACK_HOURS)
             if _window_coverage_ok(w_prior_7d, "trade_minutes"):
                 prior_vols = [
@@ -721,9 +718,7 @@ def compute_features_for_symbol(
             vols24 = [
                 b.volume_usd
                 for b in w24
-                if b is not None
-                and b.trade_minutes > 0
-                and b.volume_usd is not None
+                if b is not None and b.trade_minutes > 0 and b.volume_usd is not None
             ]
             if vols24:
                 vol_24h = sum(vols24)
@@ -786,9 +781,7 @@ def compute_features_for_symbol(
 
         # Funding last & basis 1h (and basis_1h at t-6h)
         funding_last = (
-            bar.funding_last
-            if bar.funding_minutes >= MIN_HOUR_VALID_MINUTES
-            else None
+            bar.funding_last if bar.funding_minutes >= MIN_HOUR_VALID_MINUTES else None
         )
         basis_1h = bar.basis_1h if bar.basis_minutes >= MIN_HOUR_VALID_MINUTES else None
         basis_1h_lag6: float | None = None
@@ -1414,10 +1407,7 @@ def simulate_tokyo_long_exit(
     be_trigger = entry_price * (1.0 + TOKYO_BREAKEVEN_TRIGGER_PCT)
 
     bars_seq: list[tuple[datetime, float, float, float | None]] = []
-    if (
-        entry_bar.post15_high is not None
-        and entry_bar.post15_low is not None
-    ):
+    if entry_bar.post15_high is not None and entry_bar.post15_low is not None:
         bars_seq.append(
             (
                 signal_time + HOUR,
@@ -1940,9 +1930,7 @@ def summarize_trades(
 
     # Drop single best calendar day (highest summed net PnL)
     best_day = max(by_day, key=lambda d: (sum(by_day[d]), d))
-    drop_day_nets = [
-        net for d, vals in by_day.items() if d != best_day for net in vals
-    ]
+    drop_day_nets = [net for d, vals in by_day.items() if d != best_day for net in vals]
     drop_best_day_mean = (
         round(sum(drop_day_nets) / len(drop_day_nets), 6) if drop_day_nets else None
     )
@@ -2135,8 +2123,7 @@ def summarize_t4_journal(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         sub = [
             r
             for r in rows
-            if r.get("first_at") is not None
-            and lo <= _as_utc(r["first_at"]) <= hi
+            if r.get("first_at") is not None and lo <= _as_utc(r["first_at"]) <= hi
         ]
         e1a = [
             float(r["paper_short_e1a_net_pct"]) / 100.0
@@ -2211,10 +2198,7 @@ def render_report_md(summary: Mapping[str, Any]) -> str:
     )
     if passed_rules:
         passed_str = "、".join(f"{r}（共检验 {n_rules} 条规则）" for r in passed_rules)
-        lines.append(
-            "- **通过全部门槛（仅限进入前瞻模拟盘跟踪，禁止直接实盘）**："
-            f"{passed_str}"
-        )
+        lines.append(f"- **通过全部门槛（仅限进入前瞻模拟盘跟踪，禁止直接实盘）**：{passed_str}")
     else:
         lines.append(
             f"- **结论：{n_rules} 条预注册规则无一同时通过训练集与样本外全部门槛。**"
@@ -2251,11 +2235,7 @@ def render_report_md(summary: Mapping[str, Any]) -> str:
         v = verdicts[rule]
         tr_s = "通过" if v["passed_train"] else "未通过"
         ho_s = "通过" if v["passed_holdout"] else "未通过"
-        ov_s = (
-            f"**通过**（共检验 {n_rules} 条规则）"
-            if v["passed_overall"]
-            else "未通过"
-        )
+        ov_s = f"**通过**（共检验 {n_rules} 条规则）" if v["passed_overall"] else "未通过"
         tr_f = ", ".join(v["train_failed"]) if v["train_failed"] else "无"
         ho_f = ", ".join(v["holdout_failed"]) if v["holdout_failed"] else "无"
         lines.append(f"| {rule} | {tr_s} | {ho_s} | {ov_s} | 训：{tr_f}；外：{ho_f} |")
@@ -2504,9 +2484,7 @@ async def extract_or_load_frames(
         }
         exits_map = _load_exit_events_cache(exits_path)
         t4_rows = (
-            json.loads(t4_path.read_text(encoding="utf-8"))
-            if t4_path.exists()
-            else []
+            json.loads(t4_path.read_text(encoding="utf-8")) if t4_path.exists() else []
         )
         return frames, exits_map, t4_rows
 
@@ -2593,9 +2571,7 @@ def _save_exit_events_cache(
     events: Mapping[str, Sequence[ExitTrigger]],
 ) -> None:
     payload = {
-        sym: [
-            {"signal": t.signal, "event_at": t.event_at.isoformat()} for t in trigs
-        ]
+        sym: [{"signal": t.signal, "event_at": t.event_at.isoformat()} for t in trigs]
         for sym, trigs in events.items()
     }
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

@@ -551,9 +551,7 @@ def test_all_eight_rules_f1_f2_x1_x2_exit_benchmarks_and_s1_s2():
     # All 3 costs present and ordered (10bp > 30bp > 50bp mean net)
     m_e2 = summary["metrics"]["E2"]["holdout"]
     assert (
-        m_e2["10bp"]["mean_net"]
-        > m_e2["30bp"]["mean_net"]
-        > m_e2["50bp"]["mean_net"]
+        m_e2["10bp"]["mean_net"] > m_e2["30bp"]["mean_net"] > m_e2["50bp"]["mean_net"]
     )
 
 
