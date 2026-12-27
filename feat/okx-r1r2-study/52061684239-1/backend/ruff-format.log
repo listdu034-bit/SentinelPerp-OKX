@@ -1,0 +1,27 @@
+unformatted: File would be reformatted
+    --> backend/research/okx_r1r2.py:3390:34
+     |
+3389 |     lines.append(
+     -         "## 1. 结论总览（主口径：8h 资金费周期，"
+     -         "双边成本 0.30%，t+2m 开盘入场）"
+3390 +         "## 1. 结论总览（主口径：8h 资金费周期，双边成本 0.30%，t+2m 开盘入场）"
+3391 |     )
+--------------------------------------------------------------------------------
+3596 |         lines.append(
+     -             "配对差值 Δr = r_state − r_control"
+     -             "（8h 含息 / 纯价格，95% 日聚类 CI）："
+3597 +             "配对差值 Δr = r_state − r_control（8h 含息 / 纯价格，95% 日聚类 CI）："
+3598 |         )
+     |
+
+unformatted: File would be reformatted
+    --> backend/research/okx_rules_52.py:2202:13
+     |
+2201 |         lines.append(
+     -             "- **通过全部门槛（仅限进入前瞻模拟盘跟踪，禁止直接实盘）**："
+     -             f"{passed_str}"
+2202 +             f"- **通过全部门槛（仅限进入前瞻模拟盘跟踪，禁止直接实盘）**：{passed_str}"
+2203 |         )
+     |
+
+2 files would be reformatted, 332 files already formatted
