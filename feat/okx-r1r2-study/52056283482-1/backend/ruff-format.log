@@ -1,0 +1,45 @@
+unformatted: File would be reformatted
+    --> backend/research/okx_r1r2.py:2785:18
+     |
+2784 |     lines.append("")
+     -     lines.append("## 1. 结论总览（主口径：8h 资金费周期，双边成本 0.30%，t+2m 开盘入场）")
+2785 |     lines.append(
+2786 +         "## 1. 结论总览（主口径：8h 资金费周期，双边成本 0.30%，t+2m 开盘入场）"
+2787 +     )
+2788 +     lines.append(
+2789 |         "- **重要前提**：OKX 与币安覆盖相同数周（2026-11-09 → 12-21 UTC）及相同市场行情，属于**部分复现（非独立样本）**。"
+--------------------------------------------------------------------------------
+2841 |                 vs = blk["vs_same_day_normal"]
+     -                 verd = "通过" if blk["passed"] else f"未通过({', '.join(blk['failed'])})"
+2842 +                 verd = (
+2843 +                     "通过" if blk["passed"] else f"未通过({', '.join(blk['failed'])})"
+2844 +                 )
+2845 |                 lines.append(
+--------------------------------------------------------------------------------
+2989 |         lines.append("")
+     -         lines.append("配对差值 Δr = r_state − r_control（8h 含息 / 纯价格，95% 日聚类 CI）：")
+2990 +         lines.append(
+2991 +             "配对差值 Δr = r_state − r_control（8h 含息 / 纯价格，95% 日聚类 CI）："
+2992 +         )
+2993 |         lines.append("")
+     |
+
+unformatted: File would be reformatted
+    --> backend/research/okx_rules_52.py:2201:22
+     |
+2200 |         passed_str = "、".join(f"{r}（共检验 {n_rules} 条规则）" for r in passed_rules)
+     -         lines.append(f"- **通过全部门槛（仅限进入前瞻模拟盘跟踪，禁止直接实盘）**：{passed_str}")
+2201 +         lines.append(
+2202 +             f"- **通过全部门槛（仅限进入前瞻模拟盘跟踪，禁止直接实盘）**：{passed_str}"
+2203 +         )
+2204 |     else:
+--------------------------------------------------------------------------------
+2239 |         ho_s = "通过" if v["passed_holdout"] else "未通过"
+     -         ov_s = f"**通过**（共检验 {n_rules} 条规则）" if v["passed_overall"] else "未通过"
+2240 +         ov_s = (
+2241 +             f"**通过**（共检验 {n_rules} 条规则）" if v["passed_overall"] else "未通过"
+2242 +         )
+2243 |         tr_f = ", ".join(v["train_failed"]) if v["train_failed"] else "无"
+     |
+
+2 files would be reformatted, 332 files already formatted

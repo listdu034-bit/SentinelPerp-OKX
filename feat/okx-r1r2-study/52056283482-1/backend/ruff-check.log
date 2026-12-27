@@ -1,0 +1,143 @@
+E741 Ambiguous variable name: `l`
+   --> backend/research/okx_r1r2.py:328:5
+    |
+326 |     o: float | None
+327 |     h: float | None
+328 |     l: float | None
+    |     ^
+329 |     c: float | None
+330 |     vol_usd: float
+    |
+
+E501 Line too long (90 > 88)
+    --> backend/research/okx_r1r2.py:2785:64
+     |
+2783 |     lines.append("# 决策 53：东京 R1 / R2 规则在 OKX 历史数据上的复现报告")
+2784 |     lines.append("")
+2785 |     lines.append("## 1. 结论总览（主口径：8h 资金费周期，双边成本 0.30%，t+2m 开盘入场）")
+     |                                                                                         ^^
+2786 |     lines.append(
+2787 |         "- **重要前提**：OKX 与币安覆盖相同数周（2026-11-09 → 12-21 UTC）及相同市场行情，属于**部分复现（非独立样本）**。"
+     |
+
+E501 Line too long (122 > 88)
+    --> backend/research/okx_r1r2.py:2787:66
+     |
+2785 |     lines.append("## 1. 结论总览（主口径：8h 资金费周期，双边成本 0.30%，t+2m 开盘入场）")
+2786 |     lines.append(
+2787 |         "- **重要前提**：OKX 与币安覆盖相同数周（2026-11-09 → 12-21 UTC）及相同市场行情，属于**部分复现（非独立样本）**。"
+     |                                                                                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+2788 |     )
+2789 |     r1p_fail = f"（失败项：{', '.join(s_all['r1_paired']['failed'])}）"
+     |
+
+E501 Line too long (89 > 88)
+    --> backend/research/okx_r1r2.py:2840:84
+     |
+2838 |                 nm = blk["normal_control"]
+2839 |                 vs = blk["vs_same_day_normal"]
+2840 |                 verd = "通过" if blk["passed"] else f"未通过({', '.join(blk['failed'])})"
+     |                                                                                         ^
+2841 |                 lines.append(
+2842 |                     f"| {SLICE_LABELS_ZH[sn]} | {r1['n']} ({r1['coins']}/{r1['days']}) "
+     |
+
+E501 Line too long (91 > 88)
+    --> backend/research/okx_r1r2.py:2925:70
+     |
+2923 |             f"（上半段 {r1_p['s3_s4_exits_half1']} / 下半段 "
+2924 |             f"{r1_p['s3_s4_exits_half2']}，低于 ≥15 且每半 ≥5 门槛），"
+2925 |             "**R1 样本不足（underpowered），自动切换以 normal (+3%/15m) 池作为主检验池**。"
+     |                                                                                         ^^^
+2926 |         )
+2927 |     else:
+     |
+
+E501 Line too long (90 > 88)
+    --> backend/research/okx_r1r2.py:2930:82
+     |
+2928 |         lines.append(
+2929 |             f"- **主检验池**：R1（S3/S4 主动离场 {r1_p['s3_s4_exits_total']} 次，"
+2930 |             f"上半段 {r1_p['s3_s4_exits_half1']} / 下半段 {r1_p['s3_s4_exits_half2']}）。"
+     |                                                                                          ^
+2931 |         )
+2932 |     v_str = "**通过**" if ds["passed_overall"] else "未通过"
+     |
+
+E501 Line too long (94 > 88)
+    --> backend/research/okx_r1r2.py:2986:75
+     |
+2985 |         lines.append("")
+2986 |         lines.append("配对差值 Δr = r_state − r_control（8h 含息 / 纯价格，95% 日聚类 CI）：")
+     |                                                                                         ^^^^^^
+2987 |         lines.append("")
+2988 |         lines.append(
+     |
+
+E501 Line too long (91 > 88)
+    --> backend/research/okx_r1r2.py:3018:85
+     |
+3016 |             f"- **离场后反事实节省（vs 安全止损 c，全样本）**："
+3017 |             f"全部 S3/S4 n={sv_all['n']}，均值 {_fmt_pct(sv_all['mean_net_8h'])} "
+3018 |             f"{_fmt_ci(sv_all['ci95'])}（纯价格 {_fmt_pct(sv_all.get('mean_net_price'))}，"
+     |                                                                                         ^^^
+3019 |             f"省钱占比 {_fmt_rate(sv_all.get('win_frac'))}，"
+3020 |             f"离场后至 c 退出价变化 {_fmt_pct(sv_all.get('post_exit_to_c_ret_mean'))}）；"
+     |
+
+E501 Line too long (90 > 88)
+    --> backend/research/okx_r1r2.py:3020:79
+     |
+3018 |             f"{_fmt_ci(sv_all['ci95'])}（纯价格 {_fmt_pct(sv_all.get('mean_net_price'))}，"
+3019 |             f"省钱占比 {_fmt_rate(sv_all.get('win_frac'))}，"
+3020 |             f"离场后至 c 退出价变化 {_fmt_pct(sv_all.get('post_exit_to_c_ret_mean'))}）；"
+     |                                                                                          ^
+3021 |             f"S3 n={sv_s3['n']} ({_fmt_pct(sv_s3['mean_net_8h'])})；"
+3022 |             f"S4 n={sv_s4['n']} ({_fmt_pct(sv_s4['mean_net_8h'])})。"
+     |
+
+E501 Line too long (97 > 88)
+    --> backend/research/okx_rules_52.py:2201:62
+     |
+2199 |     if passed_rules:
+2200 |         passed_str = "、".join(f"{r}（共检验 {n_rules} 条规则）" for r in passed_rules)
+2201 |         lines.append(f"- **通过全部门槛（仅限进入前瞻模拟盘跟踪，禁止直接实盘）**：{passed_str}")
+     |                                                                                         ^^^^^^^^^
+2202 |     else:
+2203 |         lines.append(
+     |
+
+E501 Line too long (90 > 88)
+    --> backend/research/okx_rules_52.py:2238:77
+     |
+2236 |         tr_s = "通过" if v["passed_train"] else "未通过"
+2237 |         ho_s = "通过" if v["passed_holdout"] else "未通过"
+2238 |         ov_s = f"**通过**（共检验 {n_rules} 条规则）" if v["passed_overall"] else "未通过"
+     |                                                                                          ^
+2239 |         tr_f = ", ".join(v["train_failed"]) if v["train_failed"] else "无"
+2240 |         ho_f = ", ".join(v["holdout_failed"]) if v["holdout_failed"] else "无"
+     |
+
+E741 Ambiguous variable name: `l`
+  --> tests/test_okx_r1r2.py:25:5
+   |
+23 |     c: float = 1.0,
+24 |     h: float | None = None,
+25 |     l: float | None = None,
+   |     ^
+26 |     vol_usd: float = 20_000.0,
+27 |     acc: float = 1.0,
+   |
+
+E741 Ambiguous variable name: `l`
+  --> tests/test_okx_r1r2.py:62:5
+   |
+60 |     o: float | None = None,
+61 |     h: float | None = None,
+62 |     l: float | None = None,
+   |     ^
+63 |     oic: float = 1_000_000.0,
+64 |     oi_status: str = "VALID",
+   |
+
+Found 13 errors.
