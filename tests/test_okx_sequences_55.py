@@ -615,3 +615,103 @@ def test_review_p1_drop_group_downtime_base_dedup_exhaustion_gap_and_extract_onl
     assert ex_res == {"extract_only": True, "symbols_extracted": 2}
     assert not (tmp_path / "summary.json").exists()
     assert not (tmp_path / "report.md").exists()
+
+
+def test_per_symbol_bounds_discovery_no_full_range_group_by(tmp_path: Path):
+    """Verify per-symbol bounds SQL with --symbols and 1-day DISTINCT without it."""
+    t_day = datetime(2026, 12, 10, 0, 0, tzinfo=UTC)
+    sample_row = _m1_row(t_day)
+
+    class _FakeConn:
+        def __init__(self) -> None:
+            self.executed: list[str] = []
+            self.fetch_calls: list[tuple[str, tuple[Any, ...]]] = []
+            self.fetchrow_calls: list[tuple[str, tuple[Any, ...]]] = []
+            self.closed = False
+
+        async def execute(self, sql: str) -> None:
+            self.executed.append(sql)
+
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+            assert "GROUP BY" not in sql
+            self.fetch_calls.append((sql, args))
+            if sql == s55.DISCOVER_SYMBOLS_LAST_DAY_SQL:
+                return [
+                    {"symbol": "AAA-USDT-SWAP"},
+                    {"symbol": "BTC-USDT-SWAP"},
+                    {"symbol": "BBB-USDT-SWAP"},
+                ]
+            if sql == s55.EXTRACT_M1_FULL_CHUNK_SQL:
+                return [sample_row]
+            raise AssertionError(f"Unexpected fetch SQL: {sql}")
+
+        async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any] | None:
+            assert "GROUP BY" not in sql
+            self.fetchrow_calls.append((sql, args))
+            assert sql == s55.SYMBOL_BOUNDS_SQL
+            return {"first_time": t_day, "last_time": t_day + MINUTE}
+
+        async def close(self) -> None:
+            self.closed = True
+
+    orig_connect = getattr(s55.asyncpg, "connect", None)
+    orig_dsn = s55._resolve_dsn
+    try:
+        # 1) With --symbols: NO DISTINCT query, per-symbol fetchrow bounds only
+        conn_a = _FakeConn()
+
+        async def _connect_a(_dsn: str) -> _FakeConn:
+            return conn_a
+
+        s55.asyncpg.connect = _connect_a
+        s55._resolve_dsn = lambda: "postgresql://fake"
+        out_a = tmp_path / "shard_a"
+        args_a = s55.parse_args(
+            [
+                "--out",
+                str(out_a),
+                "--extract-only",
+                "--sleep",
+                "0",
+                "--symbols",
+                "BBB-USDT-SWAP,BTC-USDT-SWAP,AAA-USDT-SWAP",
+            ]
+        )
+        res_a = asyncio.run(s55.run_cli(args_a))
+        assert res_a == {"extract_only": True, "symbols_extracted": 2}
+        assert conn_a.closed is True
+        assert not any(
+            sql == s55.DISCOVER_SYMBOLS_LAST_DAY_SQL for sql, _ in conn_a.fetch_calls
+        )
+        assert [args[0] for _, args in conn_a.fetchrow_calls] == [
+            "AAA-USDT-SWAP",
+            "BBB-USDT-SWAP",
+        ]
+        assert not (out_a / "summary.json").exists()
+
+        # 2) Without --symbols: 1-day DISTINCT discovery + per-symbol fetchrow bounds
+        conn_b = _FakeConn()
+
+        async def _connect_b(_dsn: str) -> _FakeConn:
+            return conn_b
+
+        s55.asyncpg.connect = _connect_b
+        out_b = tmp_path / "full_b"
+        args_b = s55.parse_args(["--out", str(out_b), "--extract-only", "--sleep", "0"])
+        res_b = asyncio.run(s55.run_cli(args_b))
+        assert res_b == {"extract_only": True, "symbols_extracted": 2}
+        disc_calls = [
+            args
+            for sql, args in conn_b.fetch_calls
+            if sql == s55.DISCOVER_SYMBOLS_LAST_DAY_SQL
+        ]
+        assert len(disc_calls) == 1
+        assert disc_calls[0][1] - disc_calls[0][0] == DAY
+        assert [args[0] for _, args in conn_b.fetchrow_calls] == [
+            "AAA-USDT-SWAP",
+            "BBB-USDT-SWAP",
+        ]
+    finally:
+        if orig_connect is not None:
+            s55.asyncpg.connect = orig_connect
+        s55._resolve_dsn = orig_dsn

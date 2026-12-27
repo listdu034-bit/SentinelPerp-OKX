@@ -204,18 +204,25 @@ for _tid, _tri, _ in PRE_REGISTERED_TRIPLES:
 for _eid, _exh, _ in PRE_REGISTERED_EXHAUSTION:
     assert all(a in PART_C_ATOM_NAMES for a in _exh), f"Non-Part-C atom in {_eid}"
 
-# Read-only DB SQL (explicit symbol + UTC bounds, is_final = true)
-DISCOVER_SYMBOL_BOUNDS_SQL = """
-SELECT
-    symbol,
-    min(time) AS first_time,
-    max(time) AS last_time
+# Read-only DB SQL (explicit symbol + UTC bounds, is_final = true; NO full GROUP BY)
+DISCOVER_SYMBOLS_LAST_DAY_SQL = """
+SELECT DISTINCT symbol
 FROM public.market_features_1m
 WHERE is_final = true
   AND time >= $1::timestamptz
   AND time < $2::timestamptz
-GROUP BY symbol
 ORDER BY symbol
+"""
+
+SYMBOL_BOUNDS_SQL = """
+SELECT
+    min(time) AS first_time,
+    max(time) AS last_time
+FROM public.market_features_1m
+WHERE symbol = $1
+  AND is_final = true
+  AND time >= $2::timestamptz
+  AND time < $3::timestamptz
 """
 
 _COL_LIST_SQL = ",\n    ".join(MINUTE_COLUMNS)
@@ -1837,34 +1844,46 @@ async def iter_symbol_full_m1(
         await conn.execute("SET default_transaction_read_only = on")
         await conn.execute(f"SET statement_timeout = {STATEMENT_TIMEOUT_MS}")
 
-        bound_rows = await conn.fetch(
-            DISCOVER_SYMBOL_BOUNDS_SQL, EXTRACT_START_UTC, EXTRACT_END_UTC
-        )
+        if filter_set:
+            candidate_syms = sorted(s for s in filter_set if s not in EXCLUDED_SYMBOLS)
+        else:
+            disc_rows = await conn.fetch(
+                DISCOVER_SYMBOLS_LAST_DAY_SQL, HOLDOUT_END - DAY, HOLDOUT_END
+            )
+            candidate_syms = sorted(
+                str(r["symbol"])
+                for r in disc_rows
+                if str(r["symbol"]) not in EXCLUDED_SYMBOLS
+            )
+
         bounds_by_sym: dict[str, tuple[datetime, datetime]] = {}
         symbols: list[str] = []
-        for r in bound_rows:
-            sym = str(r["symbol"])
-            if sym in EXCLUDED_SYMBOLS:
-                continue
-            if filter_set and sym not in filter_set:
+        for sym in candidate_syms:
+            b_row = await conn.fetchrow(
+                SYMBOL_BOUNDS_SQL, sym, EXTRACT_START_UTC, EXTRACT_END_UTC
+            )
+            if (
+                b_row is None
+                or b_row["first_time"] is None
+                or b_row["last_time"] is None
+            ):
                 continue
             symbols.append(sym)
             lo = max(
                 EXTRACT_START_UTC,
-                _as_utc(r["first_time"]).replace(
+                _as_utc(b_row["first_time"]).replace(
                     hour=0, minute=0, second=0, microsecond=0
                 ),
             )
             hi = min(
                 EXTRACT_END_UTC,
-                _as_utc(r["last_time"]).replace(
+                _as_utc(b_row["last_time"]).replace(
                     hour=0, minute=0, second=0, microsecond=0
                 )
                 + DAY,
             )
             bounds_by_sym[sym] = (lo, hi)
 
-        symbols.sort()
         if not symbols_filter:
             _atomic_write_text(sym_manifest, json.dumps(symbols, indent=2))
 
