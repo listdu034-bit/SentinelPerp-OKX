@@ -656,9 +656,142 @@ def test_day_clustered_bootstrap_concentration_pass_bar_and_offline_cache(
     assert (tmp_path / "report.md").exists()
     assert (tmp_path / "trades.csv").exists()
     md = (tmp_path / "report.md").read_text(encoding="utf-8")
-    assert "决策 52（v2 冻结版）" in md
+    assert "决策 52（v2.1 冻结版）" in md
+    assert "共检验 10 条规则" in md
     assert "未通过" in md
     with (tmp_path / "trades.csv").open(encoding="utf-8") as fh:
         rows_csv = list(csv.DictReader(fh))
     assert any(r["rule"] == "E2" for r in rows_csv)
     assert summary_out["metrics"]["E2"]["holdout"]["30bp"]["n"] == 1
+
+
+def test_v21_p1_p2_tokyo_exit_72h_cap_funding_sensitivity_and_pass_bar():
+    """Verify v2.1 rules P1/P2, Tokyo exit (-5%/BE+10%/trail-20%), 72h cap & sens."""
+    assert len(r52.PRIMARY_RULES) == 10
+    assert "P1" in r52.PRIMARY_RULES and "P2" in r52.PRIMARY_RULES
+
+    sig_t = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+
+    # 1) Tokyo exit: initial -5% stop
+    b_stop = _make_baseline_series(sig_t, base_price=1.00)
+    _replace_bar(b_stop, sig_t, open_15m=1.00, post15_high=1.02, post15_low=0.98)
+    _replace_bar(b_stop, sig_t + HOUR, high=1.01, low=0.94, close=0.95)
+    tr_s = r52.simulate_tokyo_long_exit("P1", "holdout", "T1-USDT-SWAP", sig_t, b_stop)
+    assert tr_s is not None
+    assert tr_s.exit_reason == "stop_5pct"
+    assert abs(tr_s.gross_return - (-0.05)) < 1e-9
+
+    # 2) Tokyo exit: breakeven after +10%
+    b_be = _make_baseline_series(sig_t, base_price=1.05)
+    _replace_bar(b_be, sig_t, open_15m=1.00, post15_high=1.05, post15_low=0.99)
+    _replace_bar(b_be, sig_t + HOUR, high=1.12, low=1.03, close=1.10)
+    _replace_bar(b_be, sig_t + 2 * HOUR, high=1.08, low=0.98, close=0.99)
+    tr_be = r52.simulate_tokyo_long_exit("P1", "holdout", "T2-USDT-SWAP", sig_t, b_be)
+    assert tr_be is not None
+    assert tr_be.exit_reason == "breakeven"
+    assert abs(tr_be.exit_price - 1.00) < 1e-9
+    assert abs(tr_be.gross_return) < 1e-9
+
+    # 3) Tokyo exit: trail -20% after +100% rally past 72h vs 72h-cap variant
+    b_tr = _make_baseline_series(sig_t, post_hours=95, base_price=1.50)
+    _replace_bar(
+        b_tr, sig_t, open_15m=1.00, post15_high=1.15, post15_low=0.99, close=1.12
+    )
+    for k in range(1, 75):
+        px = 1.15 + k * 0.005
+        _replace_bar(
+            b_tr, sig_t + k * HOUR, open_15m=px, high=px + 0.01, low=px - 0.01, close=px
+        )
+    # Rally to 2.00 at +80h, drop to 1.58 at +82h -> trails out at 1.60 (+60%)
+    for k in range(75, 81):
+        _replace_bar(b_tr, sig_t + k * HOUR, high=2.00, low=1.52, close=1.95)
+    _replace_bar(b_tr, sig_t + 81 * HOUR, high=1.96, low=1.90, close=1.92)
+    _replace_bar(b_tr, sig_t + 82 * HOUR, high=1.90, low=1.58, close=1.62)
+    tr_nocap = r52.simulate_tokyo_long_exit(
+        "P1", "holdout", "T3-USDT-SWAP", sig_t, b_tr
+    )
+    tr_72h = r52.simulate_tokyo_long_exit(
+        "P1_72h", "holdout", "T3-USDT-SWAP", sig_t, b_tr, max_hours=72
+    )
+    assert tr_nocap is not None and tr_72h is not None
+    assert tr_nocap.exit_reason == "trail_20"
+    assert abs(tr_nocap.gross_return - 0.60) < 1e-9
+    assert tr_72h.exit_reason == "time_72h"
+    assert tr_72h.hold_hours <= 72.5
+    assert tr_nocap.gross_return > tr_72h.gross_return
+
+    # 4) No time cap marks at last close when never stopped out
+    b_mk = _make_baseline_series(sig_t, post_hours=10, base_price=1.20)
+    _replace_bar(
+        b_mk, sig_t, open_15m=1.00, post15_high=1.04, post15_low=0.98, close=1.03
+    )
+    for k in range(1, 11):
+        px = 1.03 + k * 0.03
+        _replace_bar(b_mk, sig_t + k * HOUR, high=px + 0.01, low=px - 0.01, close=px)
+    tr_mk = r52.simulate_tokyo_long_exit("P1", "holdout", "T4-USDT-SWAP", sig_t, b_mk)
+    assert tr_mk is not None
+    assert tr_mk.exit_reason == "mark_last_close"
+    assert abs(tr_mk.exit_price - 1.33) < 1e-9
+
+    # 5) End-to-end P1 (0 < fr <= 0.01%), P1_fr_gt_1bp (fr > 0.01%), and P2 veto
+    sig_tr = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
+    sig_ho = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+
+    def _p_coin(
+        st: datetime, *, fr: float, basis: float, drop_after: bool = False
+    ) -> list[r52.HourlyBar]:
+        bars = _make_baseline_series(st, base_price=1.00)
+        _replace_bar(
+            bars,
+            st - HOUR,
+            close=1.12,
+            high=1.13,
+            low=1.08,
+            oi_coin=1_050_000.0,  # +5% >= +3%
+            account_ls=0.82,  # -18% <= -15%
+            funding_last=fr,
+            basis_1h=basis,
+        )
+        _replace_bar(bars, st, open_15m=1.12, post15_high=1.13, post15_low=1.10)
+        if drop_after:
+            _replace_bar(bars, st + HOUR, high=1.11, low=1.00, close=1.01)
+        else:
+            for k in range(1, 75):
+                _replace_bar(bars, st + k * HOUR, high=1.25, low=1.11, close=1.20)
+        return list(bars.values())
+
+    summary, trades = r52.run_study_on_frames(
+        {
+            # 0 < funding <= 0.01%: fires P1 & P1_72h ONLY (NOT P1_fr_gt_1bp)
+            "P1LOW-USDT-SWAP": _p_coin(sig_ho, fr=0.00005, basis=3.0),
+            # funding > 0.01%: fires P1, P1_72h, P1_fr_gt_1bp, P1_fr_gt_1bp_72h
+            "P1HI-USDT-SWAP": _p_coin(sig_ho, fr=0.0002, basis=4.0),
+            # P2 in train (funding < 0) and holdout (basis < 0), both lose -> P2 passes!
+            "P2TR-USDT-SWAP": _p_coin(sig_tr, fr=-0.0001, basis=2.0, drop_after=True),
+            "P2HO-USDT-SWAP": _p_coin(sig_ho, fr=0.0002, basis=-2.0, drop_after=True),
+        },
+        n_bootstrap=80,
+        seed=52,
+    )
+    assert summary["rules_tested_count"] == 10
+    p1_syms = sorted(t.symbol for t in trades if t.rule == "P1")
+    p1s_syms = sorted(t.symbol for t in trades if t.rule == "P1_fr_gt_1bp")
+    p2_syms = sorted(t.symbol for t in trades if t.rule == "P2")
+    assert p1_syms == ["P1HI-USDT-SWAP", "P1LOW-USDT-SWAP"]
+    assert p1s_syms == ["P1HI-USDT-SWAP"]
+    assert p2_syms == ["P2HO-USDT-SWAP", "P2TR-USDT-SWAP"]
+    assert len([t for t in trades if t.rule == "P1_72h"]) == 2
+    assert len([t for t in trades if t.rule == "P1_fr_gt_1bp_72h"]) == 1
+    assert len([t for t in trades if t.rule == "P2_72h"]) == 2
+
+    v_p2 = summary["verdicts"]["P2"]
+    assert v_p2["passed_train"] is True
+    assert v_p2["passed_holdout"] is True
+    assert v_p2["passed_overall"] is True
+    assert v_p2["rules_tested"] == 10
+
+    md_p = r52.render_report_md(summary)
+    assert "P2（共检验 10 条规则）" in md_p
+    assert "**通过**（共检验 10 条规则）" in md_p
+    assert "4.4 东京线索复现" in md_p
+    assert "P1_fr_gt_1bp=" in md_p

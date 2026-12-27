@@ -95,6 +95,12 @@ SHORT_TARGET_PCT = 0.20
 SHORT_MAX_STOP_PCT = 0.20
 TRAIL_STOP_PCT = 0.15
 
+# Decision 52 v2.1 Tokyo-style exit & OKX neutral funding sensitivity
+TOKYO_STOP_PCT = 0.05
+TOKYO_BREAKEVEN_TRIGGER_PCT = 0.10
+TOKYO_TRAIL_PCT = 0.20
+OKX_NEUTRAL_FUNDING_RATE = 0.0001  # 0.01%
+
 DEFAULT_BOOTSTRAP_SAMPLES = 2000
 DEFAULT_SEED = 52
 DEFAULT_CHUNK_SLEEP = 0.2
@@ -115,8 +121,25 @@ RULE_ORDER: tuple[str, ...] = (
     "X_exit_signals",
     "S1",
     "S2",
+    "P1",
+    "P1_72h",
+    "P1_fr_gt_1bp",
+    "P1_fr_gt_1bp_72h",
+    "P2",
+    "P2_72h",
 )
-PRIMARY_RULES: tuple[str, ...] = ("E1", "E2", "F1", "F2", "X1", "X2", "S1", "S2")
+PRIMARY_RULES: tuple[str, ...] = (
+    "E1",
+    "E2",
+    "F1",
+    "F2",
+    "X1",
+    "X2",
+    "S1",
+    "S2",
+    "P1",
+    "P2",
+)
 
 RULE_TITLES_ZH: dict[str, str] = {
     "B": "基准池 B（触发池，+20%/-10%/72h）",
@@ -135,6 +158,12 @@ RULE_TITLES_ZH: dict[str, str] = {
     "X_exit_signals": "基准退出：现有 exit_signals.py（同 B 入场）",
     "S1": "S1 破位做空（72h涨≥30%+回撤≥10%+距高≥3h+OI6h≥5%+delta6h<0+basis<0）",
     "S2": "S2 破位做空·追涨人群（同 S1，acc_ls_chg_6h≥+5% 替代 basis<0）",
+    "P1": "P1 溢价逼空做多（ret6h≥10%+acc≤-15%+OI≥3%+费率>0+基差>0，东京退出无时限）",
+    "P1_72h": "P1 溢价逼空做多（72h 上限变体）",
+    "P1_fr_gt_1bp": "P1 敏感性（费率>0.01% 高于OKX中性，东京退出无时限）",
+    "P1_fr_gt_1bp_72h": "P1 敏感性（费率>0.01%，72h 上限）",
+    "P2": "P2 负费率/负基差否决（同 P1 基底但费率<0 或基差<0，禁多规则，无时限）",
+    "P2_72h": "P2 负费率/负基差否决（72h 上限变体）",
 }
 
 # ---------------------------------------------------------------------------
@@ -971,6 +1000,51 @@ def matches_s2(snap: FeatureSnapshot) -> bool:
     )
 
 
+def _matches_p_base(snap: FeatureSnapshot) -> bool:
+    return (
+        snap.ret_6h is not None
+        and snap.ret_6h >= 0.10
+        and snap.acc_ls_chg_6h is not None
+        and snap.acc_ls_chg_6h <= -0.15
+        and snap.oi_chg_6h is not None
+        and snap.oi_chg_6h >= 0.03
+        and snap.funding_last is not None
+        and snap.basis_1h is not None
+    )
+
+
+def matches_p1(snap: FeatureSnapshot) -> bool:
+    """P1 premium squeeze long: base + funding_last > 0 + basis_1h > 0."""
+    return (
+        _matches_p_base(snap)
+        and snap.funding_last is not None
+        and snap.funding_last > 0.0
+        and snap.basis_1h is not None
+        and snap.basis_1h > 0.0
+    )
+
+
+def matches_p1_fr_gt_1bp(snap: FeatureSnapshot) -> bool:
+    """P1 sensitivity: funding_last > 0.01% (above OKX neutral) + basis_1h > 0."""
+    return (
+        _matches_p_base(snap)
+        and snap.funding_last is not None
+        and snap.funding_last > OKX_NEUTRAL_FUNDING_RATE
+        and snap.basis_1h is not None
+        and snap.basis_1h > 0.0
+    )
+
+
+def matches_p2(snap: FeatureSnapshot) -> bool:
+    """P2 negative-funding veto: same base as P1 but funding_last < 0 or basis < 0."""
+    return (
+        _matches_p_base(snap)
+        and snap.funding_last is not None
+        and snap.basis_1h is not None
+        and (snap.funding_last < 0.0 or snap.basis_1h < 0.0)
+    )
+
+
 # ---------------------------------------------------------------------------
 # Trade simulation (t+15m entry, conservative stop-first bracket, exits)
 # ---------------------------------------------------------------------------
@@ -1315,6 +1389,146 @@ def simulate_long_exit_variants(
     return out
 
 
+def simulate_tokyo_long_exit(
+    rule: str,
+    split: str,
+    symbol: str,
+    signal_time: datetime,
+    by_hour: Mapping[datetime, HourlyBar],
+    *,
+    max_hours: int | None = None,
+    end_limit: datetime | None = None,
+) -> TradeRecord | None:
+    """Tokyo-style long exit: -5% stop, breakeven after +10%, trail -20% from high.
+
+    When ``max_hours`` is None, walks until the last bar before ``end_limit``
+    (or end of series) and marks to market at the last close. When ``max_hours``
+    is set (e.g. 72), exits at the timeout bar if still open.
+    """
+    entry_bar = by_hour.get(signal_time)
+    if entry_bar is None or entry_bar.open_15m is None:
+        return None
+    entry_time = signal_time + timedelta(minutes=ENTRY_DELAY_MINUTES)
+    entry_price = entry_bar.open_15m
+    init_stop = entry_price * (1.0 - TOKYO_STOP_PCT)
+    be_trigger = entry_price * (1.0 + TOKYO_BREAKEVEN_TRIGGER_PCT)
+
+    bars_seq: list[tuple[datetime, float, float, float | None]] = []
+    if (
+        entry_bar.post15_high is not None
+        and entry_bar.post15_low is not None
+    ):
+        bars_seq.append(
+            (
+                signal_time + HOUR,
+                entry_bar.post15_high,
+                entry_bar.post15_low,
+                entry_bar.close,
+            )
+        )
+
+    if max_hours is not None:
+        for k in range(1, max_hours):
+            bh = signal_time + k * HOUR
+            if end_limit is not None and bh >= end_limit:
+                break
+            bar = by_hour.get(bh)
+            if bar is None or bar.high is None or bar.low is None:
+                continue
+            bars_seq.append((bh + HOUR, bar.high, bar.low, bar.close))
+    else:
+        for bh in sorted(by_hour):
+            if bh <= signal_time:
+                continue
+            if end_limit is not None and bh >= end_limit:
+                break
+            bar = by_hour[bh]
+            if bar.high is None or bar.low is None:
+                continue
+            bars_seq.append((bh + HOUR, bar.high, bar.low, bar.close))
+
+    run_high = entry_price
+    breakeven_armed = False
+    last_close: tuple[datetime, float] | None = (
+        (signal_time + HOUR, entry_bar.close) if entry_bar.close is not None else None
+    )
+
+    def _stop_level_and_reason() -> tuple[float, str]:
+        if not breakeven_armed:
+            return init_stop, "stop_5pct"
+        trail_stop = run_high * (1.0 - TOKYO_TRAIL_PCT)
+        if trail_stop > entry_price:
+            return trail_stop, "trail_20"
+        return entry_price, "breakeven"
+
+    for bar_end, hi, lo, cl in bars_seq:
+        if cl is not None:
+            last_close = (bar_end, cl)
+        cur_stop, cur_reason = _stop_level_and_reason()
+        if lo <= cur_stop:
+            return TradeRecord(
+                rule=rule,
+                split=split,
+                symbol=symbol,
+                direction="long",
+                signal_time=signal_time,
+                entry_time=entry_time,
+                entry_price=entry_price,
+                exit_time=bar_end,
+                exit_price=cur_stop,
+                exit_reason=cur_reason,
+                gross_return=(cur_stop - entry_price) / entry_price,
+                hold_hours=(bar_end - entry_time).total_seconds() / 3600.0,
+            )
+        if hi > run_high:
+            run_high = hi
+            if run_high >= be_trigger:
+                breakeven_armed = True
+        new_stop, new_reason = _stop_level_and_reason()
+        if cl is not None and cl <= new_stop:
+            return TradeRecord(
+                rule=rule,
+                split=split,
+                symbol=symbol,
+                direction="long",
+                signal_time=signal_time,
+                entry_time=entry_time,
+                entry_price=entry_price,
+                exit_time=bar_end,
+                exit_price=new_stop,
+                exit_reason=new_reason,
+                gross_return=(new_stop - entry_price) / entry_price,
+                hold_hours=(bar_end - entry_time).total_seconds() / 3600.0,
+            )
+
+    if max_hours is not None:
+        resolved = _resolve_timeout_exit(by_hour, signal_time)
+        if resolved is None:
+            return None
+        ex_t, ex_p = resolved
+        ex_reason = f"time_{max_hours}h"
+    else:
+        if last_close is None:
+            return None
+        ex_t, ex_p = last_close
+        ex_reason = "mark_last_close"
+
+    return TradeRecord(
+        rule=rule,
+        split=split,
+        symbol=symbol,
+        direction="long",
+        signal_time=signal_time,
+        entry_time=entry_time,
+        entry_price=entry_price,
+        exit_time=ex_t,
+        exit_price=ex_p,
+        exit_reason=ex_reason,
+        gross_return=(ex_p - entry_price) / entry_price,
+        hold_hours=(ex_t - entry_time).total_seconds() / 3600.0,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Full backtest engine over hourly frames
 # ---------------------------------------------------------------------------
@@ -1477,6 +1691,73 @@ def run_study_on_frames(
                     by_rule_split["S2"][split].append(tr_s2)
                     all_trades.append(tr_s2)
 
+            # v2.1 P1 premium squeeze long (Tokyo exit, no cap + 72h cap)
+            p_end_limit = HOLDOUT_START if split == "train" else None
+            if matches_p1(snap) and _cooldown_ok("P1"):
+                tr_p1 = simulate_tokyo_long_exit(
+                    "P1", split, sym, sig_t, by_hour, end_limit=p_end_limit
+                )
+                tr_p1_72 = simulate_tokyo_long_exit(
+                    "P1_72h",
+                    split,
+                    sym,
+                    sig_t,
+                    by_hour,
+                    max_hours=HORIZON_HOURS,
+                    end_limit=p_end_limit,
+                )
+                if tr_p1 is not None:
+                    last_fired["P1"] = sig_t
+                    by_rule_split["P1"][split].append(tr_p1)
+                    all_trades.append(tr_p1)
+                    if tr_p1_72 is not None:
+                        by_rule_split["P1_72h"][split].append(tr_p1_72)
+                        all_trades.append(tr_p1_72)
+
+            # v2.1 P1 sensitivity: funding_last > 0.01% (above OKX neutral)
+            if matches_p1_fr_gt_1bp(snap) and _cooldown_ok("P1_fr_gt_1bp"):
+                tr_p1s = simulate_tokyo_long_exit(
+                    "P1_fr_gt_1bp", split, sym, sig_t, by_hour, end_limit=p_end_limit
+                )
+                tr_p1s_72 = simulate_tokyo_long_exit(
+                    "P1_fr_gt_1bp_72h",
+                    split,
+                    sym,
+                    sig_t,
+                    by_hour,
+                    max_hours=HORIZON_HOURS,
+                    end_limit=p_end_limit,
+                )
+                if tr_p1s is not None:
+                    last_fired["P1_fr_gt_1bp"] = sig_t
+                    by_rule_split["P1_fr_gt_1bp"][split].append(tr_p1s)
+                    all_trades.append(tr_p1s)
+                    if tr_p1s_72 is not None:
+                        by_rule_split["P1_fr_gt_1bp_72h"][split].append(tr_p1s_72)
+                        all_trades.append(tr_p1s_72)
+
+            # v2.1 P2 negative-funding/negative-basis veto ("don't long" rule)
+            if matches_p2(snap) and _cooldown_ok("P2"):
+                tr_p2 = simulate_tokyo_long_exit(
+                    "P2", split, sym, sig_t, by_hour, end_limit=p_end_limit
+                )
+                tr_p2_72 = simulate_tokyo_long_exit(
+                    "P2_72h",
+                    split,
+                    sym,
+                    sig_t,
+                    by_hour,
+                    max_hours=HORIZON_HOURS,
+                    end_limit=p_end_limit,
+                )
+                if tr_p2 is not None:
+                    last_fired["P2"] = sig_t
+                    by_rule_split["P2"][split].append(tr_p2)
+                    all_trades.append(tr_p2)
+                    if tr_p2_72 is not None:
+                        by_rule_split["P2_72h"][split].append(tr_p2_72)
+                        all_trades.append(tr_p2_72)
+
     # Summarize all rules across all splits and all 3 cost levels
     metrics_by_rule: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
     for r_idx, rule in enumerate(RULE_ORDER):
@@ -1498,7 +1779,8 @@ def run_study_on_frames(
     t4_summary = summarize_t4_journal(t4_journal_rows)
 
     summary: dict[str, Any] = {
-        "study": "decision_52_v2_frozen",
+        "study": "decision_52_v2.1_frozen",
+        "rules_tested_count": len(PRIMARY_RULES),
         "periods_utc": {
             "train_start": TRAIN_START.isoformat(),
             "train_end": TRAIN_END.isoformat(),
@@ -1750,14 +2032,41 @@ def _check_holdout_bar(m: Mapping[str, Any]) -> tuple[dict[str, bool], list[str]
 def evaluate_pass_bar(
     metrics_by_rule: Mapping[str, Mapping[str, Mapping[str, Mapping[str, Any]]]],
 ) -> dict[str, dict[str, Any]]:
-    """Evaluate frozen v2 pass bar (at primary 30bp cost) for all 8 rules."""
+    """Evaluate frozen v2.1 pass bar (at primary 30bp cost) for all 10 rules."""
     c_key = COST_LABELS[PRIMARY_COST]
     verdicts: dict[str, dict[str, Any]] = {}
+    n_rules = len(PRIMARY_RULES)
 
     for rule in PRIMARY_RULES:
         metric_key = f"{rule}_kept" if rule in ("F1", "F2") else rule
         m_tr = metrics_by_rule[metric_key]["train"][c_key]
         m_ho = metrics_by_rule[metric_key]["holdout"][c_key]
+
+        if rule == "P2":
+            # v2.1 P2 ("don't long"): Pass = net negative in BOTH splits
+            tr_checks = {
+                "n>0": m_tr["n"] > 0,
+                "mean<0": m_tr["mean_net"] is not None and m_tr["mean_net"] < 0.0,
+            }
+            ho_checks = {
+                "n>0": m_ho["n"] > 0,
+                "mean<0": m_ho["mean_net"] is not None and m_ho["mean_net"] < 0.0,
+            }
+            tr_fails = [k for k, ok in tr_checks.items() if not ok]
+            ho_fails = [k for k, ok in ho_checks.items() if not ok]
+            pass_tr = len(tr_fails) == 0
+            pass_ho = len(ho_fails) == 0
+            verdicts[rule] = {
+                "passed_train": pass_tr,
+                "passed_holdout": pass_ho,
+                "passed_overall": pass_tr and pass_ho,
+                "rules_tested": n_rules,
+                "train_checks": tr_checks,
+                "holdout_checks": ho_checks,
+                "train_failed": tr_fails,
+                "holdout_failed": ho_fails,
+            }
+            continue
 
         tr_checks, tr_fails = _check_train_bar(m_tr)
         ho_checks, ho_fails = _check_holdout_bar(m_ho)
@@ -1806,6 +2115,7 @@ def evaluate_pass_bar(
             "passed_train": pass_tr,
             "passed_holdout": pass_ho,
             "passed_overall": pass_tr and pass_ho,
+            "rules_tested": n_rules,
             "train_checks": tr_checks,
             "holdout_checks": ho_checks,
             "train_failed": tr_fails,
@@ -1892,17 +2202,23 @@ def render_report_md(summary: Mapping[str, Any]) -> str:
     metrics = summary["metrics"]
     verdicts = summary["verdicts"]
 
+    n_rules = int(summary.get("rules_tested_count") or len(PRIMARY_RULES))
     passed_rules = [r for r in PRIMARY_RULES if verdicts[r]["passed_overall"]]
-    lines.append("# 决策 52（v2 冻结版）OKX 永续合约交易规则研究报告")
+    lines.append("# 决策 52（v2.1 冻结版）OKX 永续合约交易规则研究报告")
     lines.append("")
-    lines.append("## 1. 结论总览（主成本 0.30% 双边，t+15m 开盘入场）")
+    lines.append(
+        f"## 1. 结论总览（主成本 0.30% 双边，t+15m 开盘入场，共检验 {n_rules} 条规则）"
+    )
     if passed_rules:
+        passed_str = "、".join(f"{r}（共检验 {n_rules} 条规则）" for r in passed_rules)
         lines.append(
             "- **通过全部门槛（仅限进入前瞻模拟盘跟踪，禁止直接实盘）**："
-            f"{'、'.join(passed_rules)}"
+            f"{passed_str}"
         )
     else:
-        lines.append("- **结论：8 条预注册规则无一同时通过训练集与样本外全部门槛。**")
+        lines.append(
+            f"- **结论：{n_rules} 条预注册规则无一同时通过训练集与样本外全部门槛。**"
+        )
     lines.append(
         f"- 覆盖币种：**{summary['symbols_count']}** 个 OKX USDT 永续"
         "（已剔除 BTC/ETH）；"
@@ -1925,7 +2241,9 @@ def render_report_md(summary: Mapping[str, Any]) -> str:
     )
     lines.append("")
 
-    lines.append("## 2. 8 条规则验收判定（0.30% 主成本，逐项透明列出失败原因）")
+    lines.append(
+        f"## 2. {n_rules} 条规则验收判定（0.30% 主成本，逐项透明列出失败原因）"
+    )
     lines.append("")
     lines.append("| 规则 | 训练集 | 样本外 | 总结 | 失败项（训练集 / 样本外） |")
     lines.append("|---|---|---|---|---|")
@@ -1933,7 +2251,11 @@ def render_report_md(summary: Mapping[str, Any]) -> str:
         v = verdicts[rule]
         tr_s = "通过" if v["passed_train"] else "未通过"
         ho_s = "通过" if v["passed_holdout"] else "未通过"
-        ov_s = "**通过**" if v["passed_overall"] else "未通过"
+        ov_s = (
+            f"**通过**（共检验 {n_rules} 条规则）"
+            if v["passed_overall"]
+            else "未通过"
+        )
         tr_f = ", ".join(v["train_failed"]) if v["train_failed"] else "无"
         ho_f = ", ".join(v["holdout_failed"]) if v["holdout_failed"] else "无"
         lines.append(f"| {rule} | {tr_s} | {ho_s} | {ov_s} | 训：{tr_f}；外：{ho_f} |")
@@ -2012,6 +2334,26 @@ def render_report_md(summary: Mapping[str, Any]) -> str:
             f"T4 记录 n={mt4.get('n_events', 0)}（已结算 e1a n={mt4.get('n_e1a', 0)}，"
             f"均值 {_fmt_pct(mt4.get('e1a_mean_net'))}）"
         )
+    lines.append("")
+
+    lines.append("### 4.4 东京线索复现：P1 溢价逼空做多 / P2 负费率否决（v2.1）")
+    lines.append(
+        "- 提示：OKX 与币安覆盖相同数周及相同市场行情，本节为部分复现而非独立样本。"
+    )
+    for split_name, split_zh in (("train", "训练集"), ("holdout", "样本外")):
+        p_parts = [
+            f"{k}={_fmt_pct(metrics[k][split_name][ck]['mean_net'])}"
+            f"(n={metrics[k][split_name][ck]['n']})"
+            for k in (
+                "P1",
+                "P1_72h",
+                "P1_fr_gt_1bp",
+                "P1_fr_gt_1bp_72h",
+                "P2",
+                "P2_72h",
+            )
+        ]
+        lines.append(f"- {split_zh}：" + "；".join(p_parts))
     lines.append("")
     return "\n".join(lines)
 
