@@ -774,7 +774,7 @@ def test_review_fixes_p1_2_p1_3_p1_6_and_nits_2_3_4_6():
 
 def test_trial_audit_hard_gates_crowd_hypotheses_and_length():
     """Verify v3/v4 hard lint gates: crowd direction, hypotheses, and length."""
-    assert rep_mod.REPORT_PROMPT_VERSION == "okx-cycle-report-v4"
+    assert rep_mod.REPORT_PROMPT_VERSION == "okx-cycle-report-v5"
     assert "no_clear_crowd_signal" in rep_mod.CROWD_PATTERN_TAGS
     assert rep_mod.TAG_LABELS_ZH["no_clear_crowd_signal"] == "人群无明显信号"
     schema = rep_mod.REPORT_WRITER_JSON_SCHEMA["properties"]
@@ -929,8 +929,8 @@ def test_trial_audit_hard_gates_crowd_hypotheses_and_length():
 
 def test_coverage_pairing_partial_suppression_downtime_and_lint():
     """Verify per-phase coverage, paired ratios, <80% suppression, downtime & lint."""
-    assert pack_mod.PACK_VERSION == 4
-    assert rep_mod.REPORT_PROMPT_VERSION == "okx-cycle-report-v4"
+    assert pack_mod.PACK_VERSION == 5
+    assert rep_mod.REPORT_PROMPT_VERSION == "okx-cycle-report-v5"
     assert "trade_partial" in rep_mod.WRITER_SYSTEM_PROMPT
     assert "oi_partial" in rep_mod.WRITER_SYSTEM_PROMPT
 

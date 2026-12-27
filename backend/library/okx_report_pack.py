@@ -38,6 +38,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from backend.features.hourly import HOUR
+from backend.library.okx_atoms import MINUTE_COLUMNS, compute_atoms
 
 UTC = timezone.utc
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -65,7 +66,43 @@ BIG_HOUR_MOVE_PCT = 0.15
 MAJOR_OI_SWING_PCT = 10.0
 MAX_PHASES = 8
 CROWD_CHG_THRESHOLD_PCT = 10.0
-PACK_VERSION = 4
+PACK_VERSION = 5
+
+# Part B (doc 55): per-cycle 1m timeline around key atom moments
+MINUTE = timedelta(minutes=1)
+TIMELINE_MIN_MOMENTS = 12
+TIMELINE_MAX_MOMENTS = 16
+TIMELINE_MERGE_SECONDS = 10 * 60
+TIMELINE_FINE_PAD_MIN = 5
+TIMELINE_COARSE_PAD_MIN = 15
+TIMELINE_TOKEN_BUDGET = 8000
+TIMELINE_CHARS_PER_TOKEN = 2.5
+TIMELINE_MAX_CHARS = int(TIMELINE_TOKEN_BUDGET * TIMELINE_CHARS_PER_TOKEN)
+TIMELINE_PHASE_QUOTAS: tuple[tuple[str, int, int], ...] = (
+    ("pre_start", 2, 2),
+    ("rise", 5, 6),
+    ("top", 3, 4),
+    ("fall", 3, 4),
+)
+TIMELINE_PHASE_LABELS_ZH: dict[str, str] = {
+    "pre_start": "起涨前",
+    "rise": "上涨",
+    "top": "见顶",
+    "fall": "下跌",
+}
+TIMELINE_COLUMNS: tuple[str, ...] = (
+    "t",
+    "px",
+    "vol_k",
+    "d_pct",
+    "oi_c",
+    "acc",
+    "tpos",
+    "fr_bp",
+    "bas_bp",
+    "obi",
+    "liq_k",
+)
 
 PACK_FACTS: tuple[str, ...] = (
     "OKX 资金费率历史结算周期未记录（默认 8h，热门币可缩短至 4h/2h/1h），"
@@ -519,6 +556,543 @@ def _as_utc(ts: datetime | str) -> datetime:
 def fmt_bj(ts: datetime | str, *, end_of_hour: bool = False) -> str:
     local = _as_utc(ts).astimezone(SHANGHAI_TZ)
     return local.strftime("%m-%d %H:59" if end_of_hour else "%m-%d %H:00")
+
+
+def fmt_bj_min(ts: datetime | str) -> str:
+    return _as_utc(ts).astimezone(SHANGHAI_TZ).strftime("%m-%d %H:%M")
+
+
+def fmt_bj_hm(ts: datetime | str) -> str:
+    return _as_utc(ts).astimezone(SHANGHAI_TZ).strftime("%H:%M")
+
+
+def _minute_timeline_sql() -> str:
+    cols = ", ".join(MINUTE_COLUMNS)
+    return (
+        f"SELECT {cols} FROM public.market_features_1m "
+        "WHERE symbol = $1 AND is_final = TRUE "
+        "AND time >= $2 AND time <= $3 "
+        "ORDER BY time ASC"
+    )
+
+
+def _minute_floor(ts: datetime | str) -> datetime:
+    return _as_utc(ts).replace(second=0, microsecond=0)
+
+
+def _extract_minute_row(
+    raw: Mapping[str, Any],
+    *,
+    oi_div: float,
+    price_digits: int,
+) -> dict[str, Any] | None:
+    raw_time = raw.get("time")
+    if raw_time is None:
+        return None
+    t = _minute_floor(raw_time)
+    t_end = t + MINUTE
+    raw_px = _finite_pos(raw.get("price_close"))
+    px = round(raw_px, price_digits) if raw_px is not None else None
+
+    trade_status = str(raw.get("trade_status") or "")
+    trade_ok = trade_status in ("VALID", "ZERO")
+    vol_usd = _finite_nonneg(raw.get("volume_usd")) if trade_ok else None
+    delta_usd = _finite(raw.get("delta_usd")) if trade_ok else None
+    vol_k = round(vol_usd / 1e3, 1) if vol_usd is not None else None
+    if vol_usd is not None and vol_usd > 0 and delta_usd is not None:
+        d_pct: float | None = round(delta_usd / vol_usd * 100.0, 1)
+    elif vol_usd == 0.0 and delta_usd is not None:
+        d_pct = 0.0
+    else:
+        d_pct = None
+
+    oi_time_raw = raw.get("oi_time")
+    oi_time = _as_utc(oi_time_raw) if oi_time_raw is not None else None
+    oi_ok = str(raw.get("oi_status") or "") == "VALID" and (
+        oi_time is None or oi_time <= t_end
+    )
+    raw_oi_usd = _finite_pos(raw.get("oi_usd")) if oi_ok else None
+    if raw_oi_usd is not None and raw_px is not None:
+        oi_c: float | None = round((raw_oi_usd / raw_px) / oi_div, 2)
+    else:
+        oi_c = None
+
+    acc_time_raw = raw.get("account_ls_time")
+    acc_time = _as_utc(acc_time_raw) if acc_time_raw is not None else None
+    acc_ok = (
+        str(raw.get("account_ls_status") or "") == "VALID"
+        and (acc_time is None or acc_time <= t_end)
+    )
+    acc = _round_opt(_finite_pos(raw.get("account_ls_ratio")), 3) if acc_ok else None
+
+    tpos_time_raw = raw.get("top_position_ls_time")
+    tpos_time = _as_utc(tpos_time_raw) if tpos_time_raw is not None else None
+    tpos_ok = (
+        t >= OKX_TOP_POS_LS_1M_START
+        and str(raw.get("top_position_ls_status") or "") == "VALID"
+        and (tpos_time is None or tpos_time <= t_end)
+    )
+    tpos = (
+        _round_opt(_finite_pos(raw.get("top_position_ls_ratio")), 3)
+        if tpos_ok
+        else None
+    )
+
+    fr_time_raw = raw.get("funding_time")
+    fr_time = _as_utc(fr_time_raw) if fr_time_raw is not None else None
+    fr_ok = (
+        str(raw.get("funding_status") or "") == "VALID"
+        and (fr_time is None or fr_time <= t_end)
+    )
+    fr_raw = _finite(raw.get("funding_rate")) if fr_ok else None
+    fr_bp = round(fr_raw * 1e4, 2) if fr_raw is not None else None
+
+    bas_ok = str(raw.get("basis_status") or "") == "VALID"
+    bas_bp = _round_opt(_finite(raw.get("basis_mark_index_bps")), 1) if bas_ok else None
+
+    book_time_raw = raw.get("book_time")
+    book_time = _as_utc(book_time_raw) if book_time_raw is not None else None
+    obi_ok = str(raw.get("obi_10bps_status") or "") == "VALID" and (
+        book_time is None or book_time <= t_end
+    )
+    obi = _round_opt(_finite(raw.get("obi_10bps")), 2) if obi_ok else None
+
+    liq_ok = str(raw.get("liq_status") or "") in ("OBSERVED", "NONE_OBSERVED")
+    if liq_ok:
+        lliq_usd: float | None = _finite_nonneg(raw.get("long_liq_usd")) or 0.0
+        sliq_usd: float | None = _finite_nonneg(raw.get("short_liq_usd")) or 0.0
+        lliq_k: float | None = round(lliq_usd / 1e3, 1)
+        sliq_k: float | None = round(sliq_usd / 1e3, 1)
+        liq_k: float | None = round((lliq_usd + sliq_usd) / 1e3, 1)
+    else:
+        lliq_usd = None
+        sliq_usd = None
+        lliq_k = None
+        sliq_k = None
+        liq_k = None
+
+    return {
+        "t_utc": t,
+        "t": fmt_bj_hm(t),
+        "px": px,
+        "vol_usd": vol_usd,
+        "delta_usd": delta_usd,
+        "vol_k": vol_k,
+        "d_pct": d_pct,
+        "oi_c": oi_c,
+        "acc": acc,
+        "acc_time": acc_time if acc is not None else None,
+        "tpos": tpos,
+        "tpos_time": tpos_time if tpos is not None else None,
+        "fr_bp": fr_bp,
+        "bas_bp": bas_bp,
+        "obi": obi,
+        "lliq_usd": lliq_usd,
+        "sliq_usd": sliq_usd,
+        "lliq_k": lliq_k,
+        "sliq_k": sliq_k,
+        "liq_k": liq_k,
+        "liq_ok": liq_ok,
+    }
+
+
+def _summarize_minute_span(
+    span_rows: Sequence[Mapping[str, Any]],
+    *,
+    label: str,
+    prev_acc_time: datetime | None,
+    prev_tpos_time: datetime | None,
+) -> tuple[dict[str, Any] | None, datetime | None, datetime | None]:
+    if not span_rows:
+        return None, prev_acc_time, prev_tpos_time
+
+    px = next((r["px"] for r in reversed(span_rows) if r["px"] is not None), None)
+    oi_c = next((r["oi_c"] for r in reversed(span_rows) if r["oi_c"] is not None), None)
+    fr_bp = next(
+        (r["fr_bp"] for r in reversed(span_rows) if r["fr_bp"] is not None), None
+    )
+
+    vols = [r["vol_usd"] for r in span_rows if r["vol_usd"] is not None]
+    vol_k = round(sum(vols) / 1e3, 1) if vols else None
+    paired = [
+        (r["vol_usd"], r["delta_usd"])
+        for r in span_rows
+        if r["vol_usd"] is not None and r["delta_usd"] is not None
+    ]
+    if paired:
+        p_vol = sum(v for v, _ in paired)
+        p_delta = sum(d for _, d in paired)
+        d_pct: float | None = round(p_delta / p_vol * 100.0, 1) if p_vol > 0 else 0.0
+    else:
+        d_pct = None
+
+    acc_row = next((r for r in reversed(span_rows) if r["acc"] is not None), None)
+    last_acc_time = prev_acc_time
+    if acc_row is not None:
+        a_time = acc_row["acc_time"]
+        if a_time is not None and prev_acc_time is not None and a_time == prev_acc_time:
+            acc: float | None = None
+        else:
+            acc = acc_row["acc"]
+            if a_time is not None:
+                last_acc_time = a_time
+    else:
+        acc = None
+
+    tpos_row = next((r for r in reversed(span_rows) if r["tpos"] is not None), None)
+    last_tpos_time = prev_tpos_time
+    if tpos_row is not None:
+        tp_time = tpos_row["tpos_time"]
+        if (
+            tp_time is not None
+            and prev_tpos_time is not None
+            and tp_time == prev_tpos_time
+        ):
+            tpos: float | None = None
+        else:
+            tpos = tpos_row["tpos"]
+            if tp_time is not None:
+                last_tpos_time = tp_time
+    else:
+        tpos = None
+
+    bas_vals = [r["bas_bp"] for r in span_rows if r["bas_bp"] is not None]
+    bas_bp = round(sum(bas_vals) / len(bas_vals), 1) if bas_vals else None
+    obi_vals = [r["obi"] for r in span_rows if r["obi"] is not None]
+    obi = round(sum(obi_vals) / len(obi_vals), 2) if obi_vals else None
+
+    liq_rows = [r for r in span_rows if r["liq_ok"]]
+    if liq_rows:
+        lliq_sum = sum(float(r["lliq_usd"] or 0.0) for r in liq_rows)
+        sliq_sum = sum(float(r["sliq_usd"] or 0.0) for r in liq_rows)
+        lliq_k: float | None = round(lliq_sum / 1e3, 1)
+        sliq_k: float | None = round(sliq_sum / 1e3, 1)
+        liq_k: float | None = round((lliq_sum + sliq_sum) / 1e3, 1)
+    else:
+        lliq_k = None
+        sliq_k = None
+        liq_k = None
+
+    summary = {
+        "t": label,
+        "px": px,
+        "vol_k": vol_k,
+        "d_pct": d_pct,
+        "oi_c": oi_c,
+        "acc": acc,
+        "tpos": tpos,
+        "fr_bp": fr_bp,
+        "bas_bp": bas_bp,
+        "obi": obi,
+        "liq_k": liq_k,
+        "sliq_k": sliq_k,
+        "lliq_k": lliq_k,
+    }
+    return summary, last_acc_time, last_tpos_time
+
+
+def _atom_field(atom: Any, key: str) -> Any:
+    if isinstance(atom, Mapping):
+        return atom[key]
+    return getattr(atom, key)
+
+
+def select_timeline_moments(
+    atoms: Sequence[Any],
+    *,
+    start_at: datetime,
+    top_at: datetime,
+    end_at: datetime,
+    max_moments: int = TIMELINE_MAX_MOMENTS,
+    merge_seconds: int = TIMELINE_MERGE_SECONDS,
+) -> list[dict[str, Any]]:
+    """Select 12-16 phase-stratified key atom moments merged within 10 min."""
+    win_start = start_at - timedelta(hours=WINDOW_PAD_HOURS)
+    win_end = end_at
+    if win_end < win_start:
+        return []
+
+    rise_dur = max(timedelta(0), top_at - start_at)
+    fall_dur = max(timedelta(0), win_end - top_at)
+    top_pre = (
+        min(timedelta(hours=1), rise_dur / 4)
+        if rise_dur >= timedelta(minutes=30)
+        else rise_dur / 2
+    )
+    top_post = (
+        min(timedelta(hours=1), fall_dur / 4)
+        if fall_dur >= timedelta(minutes=30)
+        else fall_dur / 2
+    )
+    top_win_start = top_at - top_pre
+    top_win_end = top_at + top_post
+
+    by_phase: dict[str, list[dict[str, Any]]] = {
+        phase: [] for phase, _, _ in TIMELINE_PHASE_QUOTAS
+    }
+    for atom in atoms:
+        t = _minute_floor(_atom_field(atom, "t"))
+        if t < win_start or t > win_end:
+            continue
+        strength = _finite(_atom_field(atom, "strength"))
+        if strength is None:
+            continue
+        name = str(_atom_field(atom, "name"))
+        family = str(_atom_field(atom, "family"))
+        direction = int(_atom_field(atom, "direction"))
+        if t < start_at:
+            phase = "pre_start"
+        elif t < top_win_start:
+            phase = "rise"
+        elif t <= top_win_end:
+            phase = "top"
+        else:
+            phase = "fall"
+        by_phase[phase].append(
+            {
+                "t": t,
+                "name": name,
+                "family": family,
+                "direction": direction,
+                "strength": float(strength),
+                "phase": phase,
+            }
+        )
+
+    # Greedy NMS merge within 10 minutes per phase bucket (strongest atom wins).
+    clusters_by_phase: dict[str, list[dict[str, Any]]] = {}
+    for phase, items in by_phase.items():
+        items.sort(key=lambda x: (-x["strength"], x["t"], x["name"]))
+        clusters: list[dict[str, Any]] = []
+        for item in items:
+            merged = False
+            for cl in clusters:
+                if abs((item["t"] - cl["t"]).total_seconds()) <= merge_seconds:
+                    if item["name"] not in cl["atoms"]:
+                        cl["atoms"].append(item["name"])
+                    merged = True
+                    break
+            if not merged:
+                clusters.append(
+                    {
+                        "t": item["t"],
+                        "phase": phase,
+                        "strength": item["strength"],
+                        "primary_atom": item["name"],
+                        "family": item["family"],
+                        "direction": item["direction"],
+                        "atoms": [item["name"]],
+                    }
+                )
+        clusters_by_phase[phase] = clusters
+
+    selected: list[dict[str, Any]] = []
+    phase_counts = {phase: 0 for phase, _, _ in TIMELINE_PHASE_QUOTAS}
+
+    def _far_enough(cand_t: datetime) -> bool:
+        return all(
+            abs((cand_t - chosen["t"]).total_seconds()) > merge_seconds
+            for chosen in selected
+        )
+
+    def _pick_phase(phase: str, limit: int) -> None:
+        for cl in clusters_by_phase.get(phase, ()):
+            if len(selected) >= max_moments or phase_counts[phase] >= limit:
+                break
+            if cl in selected or not _far_enough(cl["t"]):
+                continue
+            selected.append(cl)
+            phase_counts[phase] += 1
+
+    # Pass 1: base quotas (2 pre_start, 5 rise, 3 top, 3 fall -> 13)
+    for phase, base_q, _ in TIMELINE_PHASE_QUOTAS:
+        _pick_phase(phase, base_q)
+
+    # Pass 2: cap top-up (rise -> 6, top -> 4, fall -> 4 -> up to 16)
+    for phase, _, max_q in TIMELINE_PHASE_QUOTAS:
+        _pick_phase(phase, max_q)
+
+    # Pass 3: backfill remaining slots from strongest non-overlapping clusters
+    if len(selected) < max_moments:
+        remaining = [
+            cl
+            for clusters in clusters_by_phase.values()
+            for cl in clusters
+            if cl not in selected
+        ]
+        remaining.sort(key=lambda x: (-x["strength"], x["t"], x["primary_atom"]))
+        for cl in remaining:
+            if len(selected) >= max_moments:
+                break
+            if _far_enough(cl["t"]):
+                selected.append(cl)
+                phase_counts[cl["phase"]] += 1
+
+    selected.sort(key=lambda x: x["t"])
+    return selected
+
+
+def build_timeline_block(
+    cycle: Mapping[str, Any],
+    minute_rows: Sequence[Mapping[str, Any]] | None,
+    *,
+    oi_unit: str,
+    oi_div: float,
+    price_digits: int,
+    atoms: Sequence[Any] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Build Doc 55 Part B per-cycle 1m timeline block around key atom moments."""
+    empty_block: dict[str, Any] = {
+        "columns": list(TIMELINE_COLUMNS),
+        "oi_coin_unit": oi_unit,
+        "count": 0,
+        "phase_counts": {p: 0 for p, _, _ in TIMELINE_PHASE_QUOTAS},
+        "moments": [],
+    }
+    if not minute_rows:
+        return empty_block
+
+    valid_raw = [r for r in minute_rows if isinstance(r, Mapping) and r.get("time")]
+    if not valid_raw:
+        return empty_block
+
+    as_of = _as_utc(now) if now is not None else datetime.now(UTC)
+    symbol = str(cycle["symbol"])
+    start_at = _as_utc(cycle["start_at"])
+    top_at = _as_utc(cycle.get("top_at") or cycle["extreme_at"])
+    end_at = (
+        min(as_of, _as_utc(cycle["end_at"]))
+        if cycle.get("end_at") is not None
+        else as_of
+    )
+
+    atom_list = (
+        list(atoms)
+        if atoms is not None
+        else list(compute_atoms(symbol, valid_raw))
+    )
+    chosen = select_timeline_moments(
+        atom_list,
+        start_at=start_at,
+        top_at=top_at,
+        end_at=end_at,
+    )
+    if not chosen:
+        return empty_block
+
+    by_min: dict[datetime, dict[str, Any]] = {}
+    for raw in valid_raw:
+        ext = _extract_minute_row(raw, oi_div=oi_div, price_digits=price_digits)
+        if ext is not None:
+            by_min[ext["t_utc"]] = ext
+
+    moments: list[dict[str, Any]] = []
+    phase_counts = {p: 0 for p, _, _ in TIMELINE_PHASE_QUOTAS}
+    for idx, cl in enumerate(chosen, start=1):
+        t0 = cl["t"]
+        pre_span = [
+            by_min[t0 + timedelta(minutes=m)]
+            for m in range(-TIMELINE_COARSE_PAD_MIN, -TIMELINE_FINE_PAD_MIN)
+            if (t0 + timedelta(minutes=m)) in by_min
+        ]
+        fine_span = [
+            by_min[t0 + timedelta(minutes=m)]
+            for m in range(-TIMELINE_FINE_PAD_MIN, TIMELINE_FINE_PAD_MIN + 1)
+            if (t0 + timedelta(minutes=m)) in by_min
+        ]
+        post_span = [
+            by_min[t0 + timedelta(minutes=m)]
+            for m in range(TIMELINE_FINE_PAD_MIN + 1, TIMELINE_COARSE_PAD_MIN + 1)
+            if (t0 + timedelta(minutes=m)) in by_min
+        ]
+        if not fine_span and not pre_span and not post_span:
+            continue
+
+        pre_summary, last_acc_t, last_tpos_t = _summarize_minute_span(
+            pre_span,
+            label="-15..-6",
+            prev_acc_time=None,
+            prev_tpos_time=None,
+        )
+        fine_rows: list[dict[str, Any]] = []
+        for r in fine_span:
+            acc_val = r["acc"]
+            a_time = r["acc_time"]
+            if acc_val is not None:
+                if (
+                    a_time is not None
+                    and last_acc_t is not None
+                    and a_time == last_acc_t
+                ):
+                    acc_val = None
+                elif a_time is not None:
+                    last_acc_t = a_time
+
+            tpos_val = r["tpos"]
+            tp_time = r["tpos_time"]
+            if tpos_val is not None:
+                if (
+                    tp_time is not None
+                    and last_tpos_t is not None
+                    and tp_time == last_tpos_t
+                ):
+                    tpos_val = None
+                elif tp_time is not None:
+                    last_tpos_t = tp_time
+
+            fine_rows.append(
+                {
+                    "t": r["t"],
+                    "px": r["px"],
+                    "vol_k": r["vol_k"],
+                    "d_pct": r["d_pct"],
+                    "oi_c": r["oi_c"],
+                    "acc": acc_val,
+                    "tpos": tpos_val,
+                    "fr_bp": r["fr_bp"],
+                    "bas_bp": r["bas_bp"],
+                    "obi": r["obi"],
+                    "liq_k": r["liq_k"],
+                    "sliq_k": r["sliq_k"],
+                    "lliq_k": r["lliq_k"],
+                }
+            )
+
+        post_summary, _, _ = _summarize_minute_span(
+            post_span,
+            label="+6..+15",
+            prev_acc_time=last_acc_t,
+            prev_tpos_time=last_tpos_t,
+        )
+
+        has_pre1206_liq = any(
+            r["liq_ok"] and r["t_utc"] < LIQ_LATE_FIX_UTC
+            for r in (*pre_span, *fine_span, *post_span)
+        )
+        phase_counts[cl["phase"]] = phase_counts.get(cl["phase"], 0) + 1
+        moments.append(
+            {
+                "id": f"M{idx}",
+                "phase": cl["phase"],
+                "t_bj": fmt_bj_min(t0),
+                "t_utc": t0.isoformat(),
+                "atoms": cl["atoms"][:4],
+                "strength": round(float(cl["strength"]), 3),
+                "liq_lower_bound_strong": has_pre1206_liq,
+                "pre_summary": pre_summary,
+                "rows": fine_rows,
+                "post_summary": post_summary,
+            }
+        )
+
+    return {
+        "columns": list(TIMELINE_COLUMNS),
+        "oi_coin_unit": oi_unit,
+        "count": len(moments),
+        "phase_counts": phase_counts,
+        "moments": moments,
+    }
 
 
 def _finite(val: Any) -> float | None:
@@ -1563,6 +2137,8 @@ def build_okx_report_pack_from_rows(
     library_cohort: Sequence[Mapping[str, Any]] = (),
     has_1m: bool = True,
     now: datetime | None = None,
+    minute_rows: Sequence[Mapping[str, Any]] | None = None,
+    atoms: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     """Build complete deterministic OKX report data pack from hourly rows."""
     as_of = _as_utc(now) if now is not None else datetime.now(UTC)
@@ -2209,6 +2785,16 @@ def build_okx_report_pack_from_rows(
     )
     cycle_max_high_at = max_hi_row["bj"] if max_hi_row is not None else None
 
+    timeline = build_timeline_block(
+        cycle,
+        minute_rows,
+        oi_unit=oi_unit,
+        oi_div=oi_div,
+        price_digits=p_digits,
+        atoms=atoms,
+        now=as_of,
+    )
+
     return {
         "pack_version": PACK_VERSION,
         "exchange": "okx",
@@ -2311,6 +2897,7 @@ def build_okx_report_pack_from_rows(
         "phases": phases,
         "major_events": major_events,
         "library_comparison": library_comparison,
+        "timeline": timeline,
         "hourly": hourly_compact,
     }
 
@@ -2380,6 +2967,20 @@ async def build_okx_report_pack(
         else await fetch_library_cohort_metrics(conn)
     )
 
+    minute_rows: list[dict[str, Any]] = []
+    if has_1m:
+        tl_fetch_start = start_at - timedelta(hours=PRIOR_7D_HOURS + WINDOW_PAD_HOURS)
+        tl_end_anchor = min(as_of, end_at) if end_at is not None else as_of
+        tl_fetch_end = min(
+            as_of, tl_end_anchor + timedelta(minutes=TIMELINE_COARSE_PAD_MIN)
+        )
+        minute_rows = [
+            dict(r)
+            for r in await conn.fetch(
+                _minute_timeline_sql(), symbol, tl_fetch_start, tl_fetch_end
+            )
+        ]
+
     return build_okx_report_pack_from_rows(
         cycle,
         raw_rows,
@@ -2387,6 +2988,7 @@ async def build_okx_report_pack(
         library_cohort=cohort_rows,
         has_1m=has_1m,
         now=as_of,
+        minute_rows=minute_rows,
     )
 
 
@@ -2438,8 +3040,108 @@ def build_pack_summary(pack: Mapping[str, Any] | None) -> dict[str, Any]:
             for p in (pack.get("phases") or ())
         ],
         "major_events": pack.get("major_events") or {},
+        "timeline_count": int((pack.get("timeline") or {}).get("count") or 0),
         "reviewed_count": (pack.get("library_comparison") or {}).get("reviewed_count"),
     }
+
+
+def _compact_tl_num(val: Any, *, signed: bool = False) -> str:
+    if val is None:
+        return "-"
+    num = float(val)
+    if not math.isfinite(num):
+        return "-"
+    if num == 0.0:
+        return "0"
+    if num.is_integer():
+        return f"{int(num):+d}" if signed else f"{int(num)}"
+    text = f"{num:+.10f}" if signed else f"{num:.10f}"
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
+def _fmt_tl_liq(row: Mapping[str, Any]) -> str:
+    if row.get("liq_k") is None:
+        return "-"
+    s = float(row.get("sliq_k") or 0.0)
+    l_val = float(row.get("lliq_k") or 0.0)
+    if s > 0 and l_val > 0:
+        return f"S{_compact_tl_num(s)}/L{_compact_tl_num(l_val)}"
+    if s > 0:
+        return f"S{_compact_tl_num(s)}"
+    if l_val > 0:
+        return f"L{_compact_tl_num(l_val)}"
+    return "0"
+
+
+def _fmt_tl_row(row: Mapping[str, Any]) -> str:
+    return "|".join(
+        (
+            str(row.get("t") or "-"),
+            _compact_tl_num(row.get("px")),
+            _compact_tl_num(row.get("vol_k")),
+            _compact_tl_num(row.get("d_pct"), signed=True),
+            _compact_tl_num(row.get("oi_c")),
+            _compact_tl_num(row.get("acc")),
+            _compact_tl_num(row.get("tpos")),
+            _compact_tl_num(row.get("fr_bp")),
+            _compact_tl_num(row.get("bas_bp")),
+            _compact_tl_num(row.get("obi"), signed=True),
+            _fmt_tl_liq(row),
+        )
+    )
+
+
+def format_timeline_for_prompt(
+    timeline: Mapping[str, Any] | None,
+    *,
+    max_chars: int = TIMELINE_MAX_CHARS,
+) -> str:
+    """Format Doc 55 Part B 1m timeline block compactly within <=8k tokens."""
+    if not isinstance(timeline, Mapping):
+        return ""
+    moments = list(timeline.get("moments") or ())
+    if not moments:
+        return ""
+    unit = str(timeline.get("oi_coin_unit") or "")
+
+    def _render(items: Sequence[Mapping[str, Any]]) -> str:
+        header = [
+            f"## 逐分钟时间线（关键时刻 ±15 分钟，共 {len(items)} 个）",
+            (
+                f"列：t|px|vol_k|d_pct|oi_c({unit or '个'})|acc|tpos|"
+                "fr_bp|bas_bp|obi|liq_k(S空/L多,$k下限;5m未变印-)"
+            ),
+        ]
+        blocks: list[str] = list(header)
+        for m in items:
+            phase_key = str(m.get("phase"))
+            phase_zh = TIMELINE_PHASE_LABELS_ZH.get(phase_key, phase_key)
+            atoms_s = ",".join(str(a) for a in (m.get("atoms") or ())[:3])
+            lb = " [liq_lower_bound_strong]" if m.get("liq_lower_bound_strong") else ""
+            blocks.append(f"### {m['id']} [{phase_zh}] {m['t_bj']} ({atoms_s}){lb}")
+            pre = m.get("pre_summary")
+            if isinstance(pre, Mapping):
+                blocks.append(_fmt_tl_row(pre))
+            for r in m.get("rows") or ():
+                blocks.append(_fmt_tl_row(r))
+            post = m.get("post_summary")
+            if isinstance(post, Mapping):
+                blocks.append(_fmt_tl_row(post))
+        return "\n".join(blocks)
+
+    rendered = _render(moments)
+    if len(rendered) <= max_chars:
+        return rendered
+
+    # Safety trim: drop lowest-strength moments while keeping chronological order.
+    ranked = list(moments)
+    while len(ranked) > 1 and len(rendered) > max_chars:
+        weakest = min(ranked, key=lambda m: float(m.get("strength") or 0.0))
+        ranked.remove(weakest)
+        rendered = _render(ranked)
+    return rendered
 
 
 def _fmt_num(val: Any, suffix: str = "") -> str:
@@ -2802,5 +3504,9 @@ def format_pack_for_prompt(pack: Mapping[str, Any]) -> str:
             "- 最大单小时多头爆仓（下限）："
             + "；".join(f"{e['at_bj']} {e['long_liq_k']}k" for e in l_top)
         )
+
+    tl_text = format_timeline_for_prompt(pack.get("timeline"))
+    if tl_text:
+        lines.append("\n" + tl_text)
 
     return "\n".join(lines)

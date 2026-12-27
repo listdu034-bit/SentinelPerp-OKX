@@ -17,6 +17,8 @@ CLI contract (JSON arrays on stdout/stdin, inside api container):
   python -m backend.library.okx_reports --show-pack ID
   python -m backend.library.okx_reports --approve 1,2,3
   python -m backend.library.okx_reports --flag 1,2 --note "text"
+  python -m backend.library.okx_reports --retry-failed 1,2|all
+  python -m backend.library.okx_reports --regen-passed 1,2|all [--dry-run]
   python -m backend.library.okx_reports --release 1,2
   python -m backend.library.okx_reports --status
 """
@@ -46,18 +48,20 @@ from backend.library.okx_report_pack import (
     OKX_NEUTRAL_FUNDING_PCT,
     OKX_TOP_POS_LS_1M_START,
     PACK_VERSION,
+    TIMELINE_CHARS_PER_TOKEN,
     build_okx_report_pack,
     build_pack_summary,
     fetch_library_cohort_metrics,
     fmt_bj,
     format_pack_for_prompt,
+    format_timeline_for_prompt,
 )
 
 UTC = timezone.utc
 
 # Advisory lock for okxlib reports (next after okx_v3=420240 and okx_review=420241).
 LOCK = 420242
-REPORT_PROMPT_VERSION = "okx-cycle-report-v4"
+REPORT_PROMPT_VERSION = "okx-cycle-report-v5"
 DEFAULT_WRITER_MODEL = "gemini (advisor agy)"
 LEAD_AUDITOR_MODEL = "lead claude-opus-5-5"
 CLAIM_LEASE_DURATION = timedelta(minutes=30)
@@ -67,6 +71,8 @@ NEUTRAL_FUNDING_CLAMP_PCT = OKX_NEUTRAL_FUNDING_PCT
 MAX_LEAD_NOTE_LEN = 500
 MAX_ONE_LINER_CHARS = 120
 MAX_PHASE_DRIVER_CHARS = 160
+MAX_TIMELINE_BULLETS = 6
+MAX_TIMELINE_BULLET_CHARS = 120
 MAX_HYPOTHESES = 1
 VALID_STATUSES: tuple[str, ...] = (
     "pending",
@@ -146,6 +152,7 @@ REPORT_WRITER_JSON_SCHEMA: dict[str, Any] = {
     "required": [
         "one_liner",
         "phases",
+        "timeline",
         "anomalies",
         "tags",
         "hypotheses",
@@ -188,6 +195,11 @@ REPORT_WRITER_JSON_SCHEMA: dict[str, Any] = {
                     },
                 },
             },
+        },
+        "timeline": {
+            "type": "array",
+            "maxItems": MAX_TIMELINE_BULLETS,
+            "items": {"type": "string"},
         },
         "anomalies": {
             "type": "array",
@@ -253,6 +265,11 @@ WRITER_SYSTEM_PROMPT = (
     "盘口变薄/变厚与 OBI、资金费率/基差）；若某阶段缺少数据或标有 trade_partial/"
     "oi_partial（覆盖率 < 80%），直接如实写明该阶段数据缺失/覆盖不足，不要绕着"
     "残缺数据强行推算，平静横盘或数据不足段 evidence 可留空数组 []，勿凑数。\n"
+    "- timeline（对应「逐分钟时间线：谁先动、谁跟进」，最多 6 条，每条 ≤ 120 字）："
+    "若数据包包含「逐分钟时间线（关键时刻 ±15 分钟）」，按时间顺序写 1–6 条，"
+    "交代关键分钟节点谁先动、谁跟进（主动买卖/盘口/持仓/爆仓/多空比/费率的先后因果）；"
+    "每条引用的所有数字必须全部来自逐分钟时间线区块（不可混用小时段数字或心算）；"
+    "若数据包无逐分钟时间线（如仅小时线），直接返回空数组 []。\n"
     "- anomalies：仅在某指标确属极端（如分位 >=85% 或 <=15%，且样本 >=10）时写；"
     "无极端偏离或样本不足直接返回空数组 []。\n"
     "- hypotheses：默认返回空数组 []，最多 1 条。凡涉及「现货/外部/跨所/其他交易所」"
@@ -395,6 +412,10 @@ _STRUCTURAL_RE = re.compile(
     r"|\$?1,?000(?:\s*美元)?"
     r"|(?<=[比于到至为<>=])\s*1(?:\.0)?"
     r"(?=\s*(?:以下|以上|附近|下方|上方|左右|。|，|；|）|\)|$))",
+    re.IGNORECASE,
+)
+_TIMELINE_STRUCTURAL_RE = re.compile(
+    r"\bM\d+\b|\b\d{1,2}m\b|\d{1,2}\s*分钟",
     re.IGNORECASE,
 )
 _NUMBER_TOKEN_RE = re.compile(
@@ -613,10 +634,20 @@ def _collect_pack_numbers(pack: Mapping[str, Any]) -> list[float]:
                     _add((val - 1.0) * 100.0)
             if key == "percentile":
                 _add(100.0 - val)
+            if key == "fr_bp":
+                _add(val / 100.0)
             return
         if isinstance(obj, Mapping):
             for k, v in obj.items():
-                if k in ("facts", "start_utc", "end_utc"):
+                if k in (
+                    "facts",
+                    "start_utc",
+                    "end_utc",
+                    "t_utc",
+                    "strength",
+                    "count",
+                    "phase_counts",
+                ):
                     continue
                 _walk(v, str(k))
             return
@@ -625,6 +656,61 @@ def _collect_pack_numbers(pack: Mapping[str, Any]) -> list[float]:
                 _walk(item, key)
 
     _walk(pack)
+    return sorted(nums)
+
+
+def _collect_timeline_numbers(pack: Mapping[str, Any]) -> list[float]:
+    """Collect numeric values displayed in ``pack['timeline']`` only."""
+    timeline = pack.get("timeline")
+    if not isinstance(timeline, Mapping):
+        return []
+    moments = timeline.get("moments")
+    if not isinstance(moments, list) or not moments:
+        return []
+
+    nums: set[float] = set()
+    row_keys = (
+        "px",
+        "vol_k",
+        "d_pct",
+        "oi_c",
+        "acc",
+        "tpos",
+        "fr_bp",
+        "bas_bp",
+        "obi",
+        "liq_k",
+        "sliq_k",
+        "lliq_k",
+    )
+
+    def _add(v: float) -> None:
+        if not math.isfinite(v):
+            return
+        nums.add(v)
+        nums.add(abs(v))
+
+    def _walk_row(row: Any) -> None:
+        if not isinstance(row, Mapping):
+            return
+        for k in row_keys:
+            raw = row.get(k)
+            if isinstance(raw, bool) or raw is None:
+                continue
+            if isinstance(raw, (int, float)):
+                val = float(raw)
+                _add(val)
+                if k == "fr_bp":
+                    _add(val / 100.0)
+
+    for m in moments:
+        if not isinstance(m, Mapping):
+            continue
+        _walk_row(m.get("pre_summary"))
+        for r in m.get("rows") or ():
+            _walk_row(r)
+        _walk_row(m.get("post_summary"))
+
     return sorted(nums)
 
 
@@ -655,9 +741,16 @@ def _number_matches_pack(
     return False
 
 
-def _extract_unmatched_numbers(text: str, pack_nums: Sequence[float]) -> list[str]:
+def _extract_unmatched_numbers(
+    text: str,
+    pack_nums: Sequence[float],
+    *,
+    extra_structural_re: re.Pattern[str] | None = None,
+) -> list[str]:
     cleaned = _TIMESTAMP_RE.sub(" ", text)
     cleaned = _STRUCTURAL_RE.sub(" ", cleaned)
+    if extra_structural_re is not None:
+        cleaned = extra_structural_re.sub(" ", cleaned)
     bad: list[str] = []
     for match in _NUMBER_TOKEN_RE.finditer(cleaned):
         num_str = match.group(1)
@@ -1026,6 +1119,10 @@ def _collect_text_entries(report: Mapping[str, Any]) -> list[tuple[str, str]]:
     for idx, h in enumerate(report.get("hypotheses") or ()):
         if h:
             text_entries.append((f"hypotheses[{idx}]", str(h)))
+    if isinstance(report.get("timeline"), list):
+        for idx, item in enumerate(report["timeline"]):
+            if isinstance(item, str) and item.strip():
+                text_entries.append((f"timeline[{idx}]", item))
     return text_entries
 
 
@@ -1306,6 +1403,77 @@ def lint_report(
                     }
                 )
 
+    # Timeline section (Doc 55 Part B): <= 6 bullets, each <= 120 chars
+    tl_moments = list(((pack.get("timeline") or {}).get("moments")) or ())
+    has_timeline = bool(tl_moments)
+    if "timeline" not in report:
+        if has_timeline:
+            faults.append(
+                {
+                    "category": "other",
+                    "location": "timeline",
+                    "detail": "数据包包含逐分钟时间线，缺少必填字段 timeline",
+                }
+            )
+    else:
+        rep_tl = report.get("timeline")
+        if not isinstance(rep_tl, list):
+            faults.append(
+                {
+                    "category": "other",
+                    "location": "timeline",
+                    "detail": "timeline 必须是字符串数组",
+                }
+            )
+        else:
+            if has_timeline and not rep_tl:
+                faults.append(
+                    {
+                        "category": "other",
+                        "location": "timeline",
+                        "detail": "数据包包含逐分钟时间线，timeline 不能为空（1–6 条）",
+                    }
+                )
+            elif not has_timeline and rep_tl:
+                faults.append(
+                    {
+                        "category": "other",
+                        "location": "timeline",
+                        "detail": "数据包无逐分钟时间线，timeline 必须为空数组 []",
+                    }
+                )
+            if len(rep_tl) > MAX_TIMELINE_BULLETS:
+                faults.append(
+                    {
+                        "category": "too_long",
+                        "location": "timeline",
+                        "detail": (
+                            f"timeline 最多 {MAX_TIMELINE_BULLETS} 条"
+                            f"（实际 {len(rep_tl)} 条）"
+                        ),
+                    }
+                )
+            for idx, item in enumerate(rep_tl):
+                if not isinstance(item, str) or not item.strip():
+                    faults.append(
+                        {
+                            "category": "other",
+                            "location": f"timeline[{idx}]",
+                            "detail": "timeline 条目必须是非空字符串",
+                        }
+                    )
+                elif len(item.strip()) > MAX_TIMELINE_BULLET_CHARS:
+                    faults.append(
+                        {
+                            "category": "too_long",
+                            "location": f"timeline[{idx}]",
+                            "detail": (
+                                f"timeline[{idx}] 过长（{len(item.strip())} 字 "
+                                f"> {MAX_TIMELINE_BULLET_CHARS} 字上限）"
+                            ),
+                        }
+                    )
+
     # OKX data quality & gap disclosures (P1-2: no_*, no_*_before:*, partial_*:*)
     dq = set(pack.get("data_quality") or ())
     gaps_note = str(report.get("data_gaps_note") or "")
@@ -1474,6 +1642,7 @@ def lint_report(
                 )
 
     pack_nums = _collect_pack_numbers(pack)
+    timeline_nums = _collect_timeline_numbers(pack)
     pack_by_id = {str(p["id"]): p for p in pack_phases}
     gaps = pack.get("data_gaps") or {}
     agg_map = pack.get("aggregates") or {}
@@ -1741,7 +1910,24 @@ def lint_report(
                         ),
                     }
                 )
-            if not loc.endswith(".metric"):
+            if loc.startswith("timeline["):
+                unmatched_tl = _extract_unmatched_numbers(
+                    txt,
+                    timeline_nums,
+                    extra_structural_re=_TIMELINE_STRUCTURAL_RE,
+                )
+                if unmatched_tl:
+                    faults.append(
+                        {
+                            "category": "number_mismatch",
+                            "location": loc,
+                            "detail": (
+                                "以下数字未在逐分钟时间线区块中找到对应值："
+                                + ", ".join(unmatched_tl[:6])
+                            ),
+                        }
+                    )
+            elif not loc.endswith(".metric"):
                 unmatched = _extract_unmatched_numbers(txt, pack_nums)
                 if unmatched:
                     faults.append(
@@ -1899,6 +2085,16 @@ def render_report_markdown(
         )
         lines.append(f"  {driver}")
 
+    tl_bullets = [
+        str(b).strip()
+        for b in (report.get("timeline") or ())
+        if isinstance(b, str) and b.strip()
+    ]
+    if tl_bullets:
+        lines.extend(["", "## 逐分钟时间线：谁先动、谁跟进"])
+        for bullet in tl_bullets:
+            lines.append(f"- {bullet}")
+
     anomalies = report.get("anomalies") or []
     if anomalies:
         reviewed_n = (pack.get("library_comparison") or {}).get("reviewed_count", 0)
@@ -2046,6 +2242,36 @@ ORDER BY
     c.trigger_at DESC,
     c.id DESC
 LIMIT $3
+"""
+
+PASSED_REGEN_SQL = """
+SELECT
+    c.id,
+    c.symbol,
+    c.direction,
+    c.status,
+    c.start_at,
+    c.start_price,
+    coalesce(c.top_at, c.extreme_at) AS top_at,
+    coalesce(c.extreme_at, c.top_at) AS extreme_at,
+    coalesce(c.top_price, c.extreme_price) AS top_price,
+    coalesce(c.extreme_price, c.top_price) AS extreme_price,
+    c.end_at,
+    c.end_reason,
+    c.low_price,
+    c.rise_pct,
+    c.fall_pct,
+    r.id AS report_id,
+    r.version AS report_version
+FROM okxlib.library_cycle_reports r
+JOIN okxlib.library_cycles c ON c.id = r.cycle_id
+WHERE r.status = 'passed'
+  AND c.direction = 'up'
+  AND c.status = 'complete'
+  AND c.end_at IS NOT NULL
+  AND coalesce(c.end_reason, '') <> 'unverified'
+  AND ($1::bigint[] IS NULL OR r.cycle_id = ANY($1::bigint[]))
+ORDER BY r.cycle_id ASC
 """
 
 LIST_WRITTEN_SQL = """
@@ -2576,6 +2802,104 @@ async def flag_reports(
     }
 
 
+async def regenerate_passed_reports(
+    db: Any,
+    cycle_ids: Sequence[int] | None = None,
+    *,
+    dry_run: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Rebuild v5 packs (with 1m timeline) for passed cycles and re-queue them."""
+    target_ids = [int(cid) for cid in cycle_ids] if cycle_ids else None
+    now_utc = _as_utc(now) if now is not None else datetime.now(UTC)
+    requeued: list[int] = []
+    details: list[dict[str, Any]] = []
+
+    async with _acquire(db) as conn:
+        cohort_rows = await fetch_library_cohort_metrics(conn)
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", LOCK)
+            rows = await conn.fetch(PASSED_REGEN_SQL, target_ids)
+            for row in rows:
+                cycle = dict(row)
+                cid = int(cycle["id"])
+                pack = await build_okx_report_pack(
+                    conn, cycle, library_cohort=cohort_rows, now=now_utc
+                )
+                tl_text = format_timeline_for_prompt(pack.get("timeline"))
+                tl_tokens = round(len(tl_text) / TIMELINE_CHARS_PER_TOKEN)
+                tl_count = int((pack.get("timeline") or {}).get("count") or 0)
+                if not dry_run:
+                    updated = await conn.fetchrow(
+                        """
+                        UPDATE okxlib.library_cycle_reports
+                        SET status = 'pending',
+                            version = version + 1,
+                            pack = $2::jsonb,
+                            prompt_version = $3,
+                            attempts = 0,
+                            claimed_until = NULL,
+                            claim_token = NULL,
+                            audit = NULL,
+                            lead_note = NULL,
+                            next_at = $4,
+                            last_cycle_start_at = $5,
+                            last_cycle_extreme_at = $6,
+                            last_cycle_end_at = $7,
+                            last_cycle_extreme_price = $8,
+                            last_cycle_low_price = $9,
+                            last_cycle_status = $10,
+                            updated_at = $4
+                        WHERE cycle_id = $1
+                          AND status = 'passed'
+                        RETURNING cycle_id
+                        """,
+                        cid,
+                        json.dumps(pack, allow_nan=False),
+                        REPORT_PROMPT_VERSION,
+                        now_utc,
+                        _as_utc(cycle["start_at"]),
+                        _as_utc(cycle.get("extreme_at") or cycle["top_at"]),
+                        _as_utc(cycle["end_at"]),
+                        (
+                            float(cycle["extreme_price"])
+                            if cycle.get("extreme_price") is not None
+                            else None
+                        ),
+                        (
+                            float(cycle["low_price"])
+                            if cycle.get("low_price") is not None
+                            else None
+                        ),
+                        str(cycle["status"]),
+                    )
+                    if updated is None:
+                        continue
+                requeued.append(cid)
+                details.append(
+                    {
+                        "cycle_id": cid,
+                        "symbol": str(cycle["symbol"]),
+                        "pack_version": int(pack.get("pack_version") or PACK_VERSION),
+                        "timeline_moments": tl_count,
+                        "timeline_tokens_est": tl_tokens,
+                    }
+                )
+
+    requeued_set = set(requeued)
+    skipped = (
+        [cid for cid in target_ids if cid not in requeued_set]
+        if target_ids is not None
+        else []
+    )
+    return {
+        "requeued": requeued,
+        "skipped": skipped,
+        "dry_run": bool(dry_run),
+        "details": details,
+    }
+
+
 async def retry_failed_reports(
     db: Any,
     cycle_ids: Sequence[int] | None = None,
@@ -2766,6 +3090,20 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="comma-separated cycle IDs (or 'all') to reset failed -> pending",
     )
     parser.add_argument(
+        "--regen-passed",
+        default=None,
+        metavar="IDS",
+        help=(
+            "comma-separated passed cycle IDs (or 'all') to rebuild v5 packs "
+            "and re-queue as pending"
+        ),
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="preview --regen-passed without mutating okxlib.library_cycle_reports",
+    )
+    parser.add_argument(
         "--release",
         default=None,
         metavar="IDS",
@@ -2790,6 +3128,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
             args.approve is not None,
             args.flag is not None,
             args.retry_failed is not None,
+            args.regen_passed is not None,
             args.release is not None,
             args.status,
         )
@@ -2798,7 +3137,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
         sys.stderr.write(
             "Specify exactly one action: --export, --apply-responses, "
             "--list-written, --show-pack, --approve, --flag, "
-            "--retry-failed, --release, or --status\n"
+            "--retry-failed, --regen-passed, --release, or --status\n"
         )
         return 2
 
@@ -2863,6 +3202,17 @@ async def _run_cli(args: argparse.Namespace) -> int:
                 else parse_cycle_ids(args.retry_failed)
             )
             res = await retry_failed_reports(pool, cycle_ids=rf_ids)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+        if args.regen_passed is not None:
+            rg_ids = (
+                None
+                if args.regen_passed.strip().lower() == "all"
+                else parse_cycle_ids(args.regen_passed)
+            )
+            res = await regenerate_passed_reports(
+                pool, cycle_ids=rg_ids, dry_run=bool(args.dry_run)
+            )
             print(json.dumps(res, ensure_ascii=False))
             return 0
         if args.release is not None:

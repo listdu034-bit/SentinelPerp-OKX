@@ -491,6 +491,10 @@ it('renders structured collapsible 深度报告 from report JSON with array tags
           evidence: ['oi_coin -22%'],
         },
       ],
+      timeline: [
+        '12-10 08:15 主动净买先行放量（d_pct +44%），2 分钟后空爆 12.5k 跟进推升价格。',
+        '12-13 08:04 盘口 OBI 转负至 -0.28，随后多爆 18.2k 引发 oi_coin 回落。',
+      ],
       anomalies: [{ metric: 'short_liq_vol_pct', summary: '空头爆仓占比位于库内 92% 分位。' }],
       hypotheses: ['盘口变薄放大拉升斜率（待验证假设）。'],
       post_end_state: '截至 12-19 08:00，价格回到起涨区间附近，资金费回归 0.01%。',
@@ -522,6 +526,8 @@ it('renders structured collapsible 深度报告 from report JSON with array tags
   expect(within(reportRegion).getByText(/放量逼空拉升 \+116%/)).toBeTruthy();
   expect(within(reportRegion).getByText(/oi_coin 同步抬升/)).toBeTruthy();
   expect(within(reportRegion).getByText('delta: +$320K')).toBeTruthy();
+  expect(within(reportRegion).getByText(/逐分钟时间线：谁先动、谁跟进（2）/)).toBeTruthy();
+  expect(within(reportRegion).getByText(/主动净买先行放量（d_pct \+44%）/)).toBeTruthy();
   expect(within(reportRegion).getByText(/空头爆仓占比位于库内 92% 分位/)).toBeTruthy();
   expect(within(reportRegion).getByText(/截至 12-19 08:00/)).toBeTruthy();
   expect(within(reportRegion).getByText(/12-06 前清算存在约 11% 延迟/)).toBeTruthy();
@@ -532,6 +538,15 @@ it('renders structured collapsible 深度报告 from report JSON with array tags
   fireEvent.click(phasesToggle);
   expect(phasesToggle.getAttribute('aria-expanded')).toBe('false');
   expect(within(reportRegion).queryByText(/oi_coin 同步抬升/)).toBeNull();
+
+  // Collapse timeline section independently
+  const timelineToggle = within(reportRegion).getByRole('button', {
+    name: /逐分钟时间线：谁先动、谁跟进（2）/,
+  });
+  expect(timelineToggle.getAttribute('aria-expanded')).toBe('true');
+  fireEvent.click(timelineToggle);
+  expect(timelineToggle.getAttribute('aria-expanded')).toBe('false');
+  expect(within(reportRegion).queryByText(/主动净买先行放量/)).toBeNull();
 
   // Collapse all then expand all
   fireEvent.click(within(reportRegion).getByRole('button', { name: '全部收起' }));

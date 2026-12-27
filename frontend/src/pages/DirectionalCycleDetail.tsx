@@ -276,6 +276,23 @@ function buildStructuredSections(structured: V3StructuredReport): CollapsibleBlo
       ),
     });
   }
+  const timelineList = (structured.timeline ?? [])
+    .filter((item): item is string => typeof item === 'string')
+    .map(item => item.trim())
+    .filter(Boolean);
+  if (timelineList.length > 0) {
+    blocks.push({
+      key: 'timeline',
+      title: `逐分钟时间线：谁先动、谁跟进（${timelineList.length}）`,
+      content: (
+        <ul className="cycle-report-list">
+          {timelineList.map((item, idx) => (
+            <li key={idx}>{item}</li>
+          ))}
+        </ul>
+      ),
+    });
+  }
   const anomalyList = (structured.anomalies ?? [])
     .map(formatAnomalyItem)
     .filter(item => item.text.length > 0);

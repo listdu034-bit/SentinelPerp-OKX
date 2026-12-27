@@ -547,6 +547,7 @@ export interface V3ReportAnomaly {
 export interface V3StructuredReport {
   one_liner?: string;
   phases?: V3ReportPhase[];
+  timeline?: string[];
   anomalies?: (string | V3ReportAnomaly)[];
   hypotheses?: string[];
   post_end_state?: string;
@@ -570,6 +571,7 @@ export function hasStructuredReport(
   return Boolean(
     report.one_liner?.trim() ||
       (Array.isArray(report.phases) && report.phases.length > 0) ||
+      (Array.isArray(report.timeline) && report.timeline.length > 0) ||
       (Array.isArray(report.anomalies) && report.anomalies.length > 0) ||
       (Array.isArray(report.hypotheses) && report.hypotheses.length > 0) ||
       report.post_end_state?.trim() ||
