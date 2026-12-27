@@ -157,7 +157,9 @@ def test_bh_fdr_holm_carry_cap_5_and_holdout_robustness_gates():
     p_holm = s55.holm_bonferroni([0.005, 0.02, 0.04])
     assert p_holm == [0.015, 0.04, 0.04]
 
-    acc = s55.SequenceStudyAccumulator(n_bootstrap=200, seed=55)
+    acc = s55.SequenceStudyAccumulator(
+        n_bootstrap=200, train_refine_bootstrap=1000, seed=55
+    )
     # Seed 8 distinct sequences that ALL crush train (so BH survivors = 8 > cap 5)
     seq_ids = [f"S:{name}" for name in oa.PART_C_ATOM_NAMES[:8]]
     tr_base = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
@@ -382,3 +384,234 @@ def test_streaming_frame_release_offline_cache55_cli_and_okx_only_report(
     banned = ("Binance", "binance", "币安", "Bybit", "bybit", "Bitget", "bitget")
     for forbidden in banned:
         assert forbidden not in md
+
+
+def test_review_p0_adaptive_bootstrap_allows_single_winner_at_large_m():
+    """Verify P0 #1: 2-stage adaptive train bootstrap lets 1 winner pass BH at m=700."""
+    # With B1=2000 alone, p_min=1/2001=0.0005 -> m=700 gives q=0.35 > 0.10 (impossible).
+    # With Stage 2 B2=50_000, p_min=1/50001=2e-5 -> m=700 gives q=0.014 <= 0.10!
+    acc = s55.SequenceStudyAccumulator(
+        n_bootstrap=2000, train_refine_bootstrap=50_000, seed=55
+    )
+    tr_base = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
+    winner_id = "S:PX_UP_15M"
+    for i in range(30):
+        t = tr_base + (i % 12) * DAY + (i // 12) * HOUR
+        acc._seq_events[winner_id].append(
+            s55.SeqEvent(
+                seq_id=winner_id,
+                symbol=f"W{i % 15}-USDT-SWAP",
+                t=t,
+                day_utc=t.strftime("%Y-%m-%d"),
+                split="train",
+                bucket="flat",
+                ret_4h_raw=0.08,
+                ret_4h_6m_raw=0.08,
+                ret_1h_raw=0.02,
+                ret_24h_raw=0.05,
+                max_up_4h=0.09,
+                max_dn_4h=-0.01,
+                liq_1m=True,
+                dv7_usd=2_000_000.0,
+            )
+        )
+    # Directly verify Stage-2 refinement triggered on the winner
+    tr_stat = acc._eval_split(
+        acc._seq_events[winner_id],
+        direction="long",
+        boot_seed=55,
+        adaptive_refine=True,
+    )
+    assert tr_stat["boot_samples"] == 50_000
+    assert tr_stat["p_boot"] <= 0.000021
+    # Even among m=700 qualified hypotheses, rank-1 BH q <= 0.10 is now reachable!
+    q_all = s55.benjamini_hochberg([tr_stat["p_boot"]] + [0.5] * 699)
+    assert q_all[0] <= s55.TRAIN_BH_Q_MAX
+
+
+def test_review_p1_drop_group_downtime_base_dedup_exhaustion_gap_and_extract_only(
+    tmp_path: Path,
+):
+    """Verify P1 #4-#8 + P2 ci95[0]>0 & open-gap stop fills."""
+    # 1) P1 #4: worst leave-one-group-out drops monster 10-trade day, not 1-trade day
+    groups = {
+        "monster": [0.05] * 10,
+        "tiny_hi": [0.06],
+        "loss1": [-0.01] * 5,
+        "loss2": [-0.01] * 5,
+    }
+    worst_lo = s55._drop_best_group_mean(groups)
+    assert worst_lo is not None and worst_lo < 0.0
+
+    # 2) P1 #5: Post-downtime 2026-11-14 base rate populated even though t-24h is null
+    acc = s55.SequenceStudyAccumulator(
+        n_bootstrap=40, train_refine_bootstrap=40, seed=55
+    )
+    t_post = datetime(2026, 11, 14, 4, 0, tzinfo=UTC)
+    rows_post: list[dict[str, Any]] = []
+    for m in range(600):
+        ts = t_post + m * MINUTE
+        # Price rallies +5% over 4h (240m) across 11-14
+        px = 1.0 + 0.05 * (m / 240.0)
+        rows_post.append(
+            _m1_row(ts, price_open=px, price_high=px, price_low=px, price_close=px)
+        )
+    acc.add_symbol("AAA-USDT-SWAP", rows_post)
+    base_1114 = acc._base_4h_for("2026-11-14", "unknown")
+    assert base_1114 > 0.03
+
+    # 3) P1 #6: Embargo (12-07 23:00) MUST NOT suppress holdout day-1 (12-08 02:00)
+    #    and a missing/censored event MUST NOT consume the 24h dedup slot
+    acc_dedup = s55.SequenceStudyAccumulator(
+        n_bootstrap=40, train_refine_bootstrap=40, seed=55
+    )
+    t_emb = datetime(2026, 12, 7, 22, 0, tzinfo=UTC)
+    rows_emb: list[dict[str, Any]] = []
+    for m in range(660):  # 2026-12-07 22:00 .. 2026-12-08 09:00
+        ts = t_emb + m * MINUTE
+        fr = 0.0001
+        if ts in (
+            datetime(2026, 12, 7, 23, 0, tzinfo=UTC),
+            datetime(2026, 12, 8, 2, 0, tzinfo=UTC),
+        ):
+            fr = -0.0010  # triggers FUND_NEG_EXTREME
+        rows_emb.append(_m1_row(ts, funding_rate=fr))
+    acc_dedup.add_symbol("DDD-USDT-SWAP", rows_emb)
+    ho_evs = [
+        e for e in acc_dedup._seq_events["S:FUND_NEG_EXTREME"] if e.split == "holdout"
+    ]
+    assert len(ho_evs) == 1
+    assert ho_evs[0].t == datetime(2026, 12, 8, 2, 0, tzinfo=UTC)
+
+    # 4) P1 #7: Exhaustion +6m uses entry_6m & computes vs_controls_6m; train entry on
+    #    12-04 23:59 whose 72h path spills into 12-08 holdout is censored!
+    t_spill = datetime(2026, 12, 4, 23, 59, tzinfo=UTC)
+    assert t_spill + 2 * MINUTE + s55.HORIZON_72H_MINS * MINUTE > s55.HOLDOUT_START
+    # Verify _summarize_exhaustion emits vs_controls_6m with ci95
+    acc_exh = s55.SequenceStudyAccumulator(
+        n_bootstrap=40, train_refine_bootstrap=40, seed=55
+    )
+    for d in range(6):
+        dt = datetime(2026, 12, 9 + d, 10, 0, tzinfo=UTC)
+        acc_exh._exh_trades["EXH_1_HIGH_SELL"].append(
+            s55.ExhaustionTrade(
+                exh_id="EXH_1_HIGH_SELL",
+                symbol=f"E{d}-USDT-SWAP",
+                t=dt,
+                day_utc=dt.strftime("%Y-%m-%d"),
+                split="holdout",
+                exit_reason="exh_exit",
+                hold_minutes=42,
+                exh_net_2m=0.08,
+                exh_net_6m=0.07,
+                ctrl_a_trail15=0.02,
+                ctrl_b_bracket=0.01,
+                ctrl_c_safety=0.00,
+                ctrl_d2_price_only=0.01,
+                ctrl_a_trail15_6m=0.02,
+                ctrl_b_bracket_6m=0.01,
+                ctrl_c_safety_6m=0.00,
+                ctrl_d2_price_only_6m=0.01,
+                liq_1m=True,
+            )
+        )
+    exh_sum = acc_exh._summarize_exhaustion()["EXH_1_HIGH_SELL"]["slices"]["holdout"]
+    assert "vs_controls_6m" in exh_sum
+    assert exh_sum["vs_controls_6m"]["c_safety"]["beats_ci95"] is True
+
+    # 5) P2: Downward open gap fills at min(stop_px, price_open) in BOTH trail & safety
+    t_gap = datetime(2026, 12, 10, 10, 0, tzinfo=UTC)
+    gap_rows: dict[datetime, dict[str, Any]] = {
+        t_gap: _m1_row(
+            t_gap, price_open=1.0, price_high=1.0, price_low=1.0, price_close=1.0
+        ),
+        # Bar +1 opens at 0.80 (gapped below both -5% SL = 0.95 and -15% trail = 0.85)
+        t_gap + MINUTE: _m1_row(
+            t_gap + MINUTE,
+            price_open=0.80,
+            price_high=0.82,
+            price_low=0.78,
+            price_close=0.81,
+        ),
+    }
+    tr_trail = s55._sim_fixed_trail(gap_rows, t_gap, trail_pct=0.15, horizon_mins=10)
+    tr_safe = s55._sim_safety_or_exit(gap_rows, t_gap, horizon_mins=10)
+    exp_gap = 0.80 - 1.0 - s55.FEE_ROUND_TRIP
+    assert tr_trail is not None and abs(tr_trail - exp_gap) < 1e-9
+    assert tr_safe is not None and abs(tr_safe[0] - exp_gap) < 1e-9
+
+    # 6) P2: Holdout pass check enforces ci95_lo > 0
+    acc_ci = s55.SequenceStudyAccumulator(
+        n_bootstrap=200, train_refine_bootstrap=200, seed=55
+    )
+    sid = "S:PX_UP_15M"
+    tr_b = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
+    ho_b = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    for i in range(30):
+        t = tr_b + (i % 12) * DAY + (i // 12) * HOUR
+        acc_ci._seq_events[sid].append(
+            s55.SeqEvent(
+                seq_id=sid,
+                symbol=f"T{i % 15}-USDT-SWAP",
+                t=t,
+                day_utc=t.strftime("%Y-%m-%d"),
+                split="train",
+                bucket="flat",
+                ret_4h_raw=0.09,
+                ret_4h_6m_raw=0.09,
+                ret_1h_raw=0.02,
+                ret_24h_raw=0.05,
+                max_up_4h=0.10,
+                max_dn_4h=-0.01,
+                liq_1m=True,
+                dv7_usd=2_000_000.0,
+            )
+        )
+    # 5 days where 4 days gain +0.05 and 1 day loses -0.05 -> 95% CI crosses 0
+    for d in range(5):
+        for j in range(3):
+            t = ho_b + d * DAY + j * HOUR
+            acc_ci._seq_events[sid].append(
+                s55.SeqEvent(
+                    seq_id=sid,
+                    symbol=f"H{d}_{j}-USDT-SWAP",
+                    t=t,
+                    day_utc=t.strftime("%Y-%m-%d"),
+                    split="holdout",
+                    bucket="flat",
+                    ret_4h_raw=-0.05 if d == 0 else 0.05,
+                    ret_4h_6m_raw=-0.05 if d == 0 else 0.05,
+                    ret_1h_raw=0.01,
+                    ret_24h_raw=0.01,
+                    max_up_4h=0.06,
+                    max_dn_4h=-0.05,
+                    liq_1m=True,
+                    dv7_usd=2_000_000.0,
+                )
+            )
+    ci_sum, _ = acc_ci.finalize()
+    assert len(ci_sum["carried"]) == 1
+    assert "ci95_lo>0" in ci_sum["carried"][0]["holdout_failed"]
+    assert ci_sum["carried"][0]["holdout_passed"] is False
+
+    # 7) P1 #8: Atomic writes, per-symbol manifests (parallel-safe) & --extract-only
+    cache_dir = tmp_path / s55.CACHE_DIR_NAME
+    s55.save_m1_full_day_cache(cache_dir, "S1-USDT-SWAP", "20261110", rows_post[:10])
+    s55.save_m1_full_day_cache(cache_dir, "S2-USDT-SWAP", "20261110", rows_post[:10])
+    s55._atomic_write_text(
+        s55._sym_manifest_path(cache_dir, "S1-USDT-SWAP"),
+        json.dumps({"symbol": "S1-USDT-SWAP", "days": ["20261110"]}),
+    )
+    s55._atomic_write_text(
+        s55._sym_manifest_path(cache_dir, "S2-USDT-SWAP"),
+        json.dumps({"symbol": "S2-USDT-SWAP", "days": ["20261110"]}),
+    )
+    assert not list(cache_dir.rglob("*.tmp"))
+    merged = s55._load_merged_m1_manifest(cache_dir)
+    assert merged == {"S1-USDT-SWAP": ["20261110"], "S2-USDT-SWAP": ["20261110"]}
+
+    ex_args = s55.parse_args(["--out", str(tmp_path), "--offline", "--extract-only"])
+    ex_res = asyncio.run(s55.run_cli(ex_args))
+    assert ex_res == {"extract_only": True, "symbols_extracted": 2}
+    assert not (tmp_path / "summary.json").exists()
+    assert not (tmp_path / "report.md").exists()

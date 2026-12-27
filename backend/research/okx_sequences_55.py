@@ -37,6 +37,7 @@ import gc
 import gzip
 import json
 import math
+import os
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -107,6 +108,8 @@ HOLDOUT_MIN_N = 15
 HOLDOUT_MIN_DAYS = 5
 
 DEFAULT_BOOTSTRAP = 2000
+TRAIN_BOOT_STAGE2 = 50_000
+TRAIN_BOOT_REFINE_LE_ZERO = 10
 DEFAULT_SEED = 55
 DEFAULT_SLEEP = 0.1
 
@@ -270,6 +273,10 @@ class ExhaustionTrade:
     ctrl_b_bracket: float
     ctrl_c_safety: float
     ctrl_d2_price_only: float
+    ctrl_a_trail15_6m: float | None
+    ctrl_b_bracket_6m: float | None
+    ctrl_c_safety_6m: float | None
+    ctrl_d2_price_only_6m: float | None
     liq_1m: bool
 
 
@@ -395,10 +402,11 @@ def match_sequences_for_symbol(
     )
 
     def _record(seq_id: str, ts: datetime) -> None:
-        prev = last_emit.get(seq_id)
-        if prev is not None and (ts - prev) < dedupe_span:
-            return
-        last_emit[seq_id] = ts
+        if dedupe_mins > 0:
+            prev = last_emit.get(seq_id)
+            if prev is not None and (ts - prev) < dedupe_span:
+                return
+            last_emit[seq_id] = ts
         out.append((seq_id, ts))
 
     # Group atoms by minute so same-minute atoms do NOT trigger strictly-ordered pairs
@@ -583,7 +591,9 @@ def _sim_fixed_trail(
         l_eff = (_finite_pos(r.get("price_low")) if r is not None else None) or last_c
         stop_px = peak * (1.0 - trail_pct)
         if l_eff is not None and l_eff <= stop_px:
-            return stop_px / entry - 1.0 - FEE_ROUND_TRIP
+            op = _row_open(r)
+            exec_px = min(stop_px, op) if op is not None else stop_px
+            return exec_px / entry - 1.0 - FEE_ROUND_TRIP
         if h_eff is not None and h_eff > peak:
             peak = h_eff
     end_c = _horizon_close(row_by_ts, entry_t + (horizon_mins - 1) * MINUTE)
@@ -662,9 +672,11 @@ def _sim_safety_or_exit(
                 assert pending_reason is not None
                 return fill_px / entry - 1.0 - FEE_ROUND_TRIP, pending_reason, k
 
-        # 2) 1m safety stop ALWAYS checked first on every 1m bar
+        # 2) 1m safety stop ALWAYS checked first on every 1m bar (gap fills at min)
         if l_eff is not None and l_eff <= stop_px:
-            return stop_px / entry - 1.0 - FEE_ROUND_TRIP, stop_reason, k
+            op = _row_open(r)
+            exec_px = min(stop_px, op) if op is not None else stop_px
+            return exec_px / entry - 1.0 - FEE_ROUND_TRIP, stop_reason, k
 
         if h_eff is not None and h_eff > peak:
             peak = h_eff
@@ -750,23 +762,24 @@ def _find_exhaustion_times(
 # ---------------------------------------------------------------------------
 
 
-def day_block_bootstrap_one_sided_p(
+def _day_block_bootstrap_stats(
     by_day: Mapping[str, Sequence[float]],
     *,
     n_bootstrap: int = DEFAULT_BOOTSTRAP,
     seed: int = DEFAULT_SEED,
-) -> tuple[float, list[float | None]]:
-    """Day-clustered bootstrap CI and conservative one-sided p-value for mean > 0."""
+) -> tuple[float, list[float | None], int]:
+    """Return ``(one_sided_p, ci95, le_zero_count)`` via day-block bootstrap."""
     days = sorted(d for d, vals in by_day.items() if vals)
     if not days:
-        return 1.0, [None, None]
+        return 1.0, [None, None], n_bootstrap
     rng = Random(seed)
     n_days = len(days)
     day_sums = [sum(by_day[d]) for d in days]
     day_cnts = [len(by_day[d]) for d in days]
+    b_cnt = max(1, n_bootstrap)
     means: list[float] = []
     le_zero = 0
-    for _ in range(max(1, n_bootstrap)):
+    for _ in range(b_cnt):
         tot = 0.0
         cnt = 0
         for _ in range(n_days):
@@ -778,10 +791,23 @@ def day_block_bootstrap_one_sided_p(
         if m <= 0.0:
             le_zero += 1
     means.sort()
-    lo_i = max(0, min(len(means) - 1, int(0.025 * (len(means) - 1))))
-    hi_i = max(0, min(len(means) - 1, int(0.975 * (len(means) - 1))))
-    p_val = (1.0 + le_zero) / (len(means) + 1.0)
-    return round(p_val, 6), [round(means[lo_i], 6), round(means[hi_i], 6)]
+    lo_i = max(0, min(b_cnt - 1, int(0.025 * (b_cnt - 1))))
+    hi_i = max(0, min(b_cnt - 1, int(0.975 * (b_cnt - 1))))
+    p_val = (1.0 + le_zero) / (b_cnt + 1.0)
+    return round(p_val, 8), [round(means[lo_i], 6), round(means[hi_i], 6)], le_zero
+
+
+def day_block_bootstrap_one_sided_p(
+    by_day: Mapping[str, Sequence[float]],
+    *,
+    n_bootstrap: int = DEFAULT_BOOTSTRAP,
+    seed: int = DEFAULT_SEED,
+) -> tuple[float, list[float | None]]:
+    """Day-clustered bootstrap CI and conservative one-sided p-value for mean > 0."""
+    p_val, ci95, _ = _day_block_bootstrap_stats(
+        by_day, n_bootstrap=n_bootstrap, seed=seed
+    )
+    return p_val, ci95
 
 
 def benjamini_hochberg(p_values: Sequence[float]) -> list[float]:
@@ -817,22 +843,43 @@ def holm_bonferroni(p_values: Sequence[float]) -> list[float]:
 
 
 def _drop_best_group_mean(groups: Mapping[str, Sequence[float]]) -> float | None:
-    """Mean after removing the single group (day or coin) with highest group mean."""
+    """Worst leave-one-group-out mean across all non-empty groups (day or coin)."""
     non_empty = {k: list(v) for k, v in groups.items() if v}
     if len(non_empty) <= 1:
         return None
-    best_k = max(non_empty, key=lambda k: sum(non_empty[k]) / len(non_empty[k]))
-    rem = [x for k, vals in non_empty.items() if k != best_k for x in vals]
-    return round(sum(rem) / len(rem), 6) if rem else None
+    total_sum = sum(sum(v) for v in non_empty.values())
+    total_cnt = sum(len(v) for v in non_empty.values())
+    worst: float | None = None
+    for vals in non_empty.values():
+        rem_cnt = total_cnt - len(vals)
+        if rem_cnt <= 0:
+            continue
+        m = (total_sum - sum(vals)) / rem_cnt
+        if worst is None or m < worst:
+            worst = m
+    return round(worst, 6) if worst is not None else None
 
 
 # ---------------------------------------------------------------------------
-# Streaming per-symbol accumulator (peak memory < 600 MB across 289 coins)
+# Atomic file helpers & streaming per-symbol accumulator (peak memory < 600 MB)
 # ---------------------------------------------------------------------------
+
+
+def _tmp_path_for(path: Path) -> Path:
+    return path.with_name(f".{path.name}.{os.getpid()}.tmp")
+
+
+def _atomic_write_text(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _tmp_path_for(path)
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+    return path
 
 
 def write_atoms_csv_gz(path: Path, atoms: Sequence[Atom]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _tmp_path_for(path)
     fields = [
         "symbol",
         "t",
@@ -843,7 +890,7 @@ def write_atoms_csv_gz(path: Path, atoms: Sequence[Atom]) -> Path:
         "part_c",
         "values_json",
     ]
-    with gzip.open(path, "wt", newline="", encoding="utf-8") as fh:
+    with gzip.open(tmp, "wt", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=fields)
         w.writeheader()
         for a in atoms:
@@ -859,6 +906,7 @@ def write_atoms_csv_gz(path: Path, atoms: Sequence[Atom]) -> Path:
                     "values_json": json.dumps(a.values, sort_keys=True),
                 }
             )
+    os.replace(tmp, path)
     return path
 
 
@@ -869,10 +917,12 @@ class SequenceStudyAccumulator:
         self,
         *,
         n_bootstrap: int = DEFAULT_BOOTSTRAP,
+        train_refine_bootstrap: int = TRAIN_BOOT_STAGE2,
         seed: int = DEFAULT_SEED,
         atoms_out_dir: Path | None = None,
     ) -> None:
         self.n_bootstrap = n_bootstrap
+        self.train_refine_bootstrap = max(n_bootstrap, train_refine_bootstrap)
         self.seed = seed
         self.atoms_out_dir = atoms_out_dir
         self.specs = build_candidate_specs()
@@ -925,38 +975,48 @@ class SequenceStudyAccumulator:
         dv7_by_day = _build_dv7_by_day(rows)
 
         # 1) Accumulate same-day return-bucket base rates at hourly :00 marks
+        #    Always populate _base_4h_day even when t - 24h falls in downtime (11-14).
         for t, r in row_by_ts.items():
             if t.minute != 0:
                 continue
             if classify_split(t) is None:
-                continue
-            r_prev = row_by_ts.get(t - DAY)
-            c_now = _finite_pos(r.get("price_close"))
-            c_old = _finite_pos(r_prev.get("price_close")) if r_prev else None
-            if c_now is None or c_old is None or c_old <= 0.0:
                 continue
             ret4 = _forward_ret(
                 row_by_ts, t + ENTRY_DELAY_PRIMARY * MINUTE, HORIZON_4H_MINS
             )
             if ret4 is None:
                 continue
-            bkt = classify_ret_bucket(c_now / c_old - 1.0)
             d_str = t.strftime("%Y-%m-%d")
-            self._base_4h[(d_str, bkt)][0] += ret4
-            self._base_4h[(d_str, bkt)][1] += 1.0
             self._base_4h_day[d_str][0] += ret4
             self._base_4h_day[d_str][1] += 1.0
+            r_prev = row_by_ts.get(t - DAY)
+            c_now = _finite_pos(r.get("price_close"))
+            c_old = _finite_pos(r_prev.get("price_close")) if r_prev else None
+            if c_now is not None and c_old is not None and c_old > 0.0:
+                bkt = classify_ret_bucket(c_now / c_old - 1.0)
+                self._base_4h[(d_str, bkt)][0] += ret4
+                self._base_4h[(d_str, bkt)][1] += 1.0
 
-        # 2) Match Part-C sequences (deduped 1/coin/24h per sequence)
-        completions = match_sequences_for_symbol(atoms)
-        for seq_id, t in completions:
+        # 2) Match Part-C sequences: dedup 24h ONLY on valid events, reset per split
+        raw_completions = match_sequences_for_symbol(atoms, dedupe_mins=0)
+        dedupe_span = timedelta(minutes=DEDUPE_MINS)
+        last_valid_seq: dict[tuple[str, str], datetime] = {}
+        px_up_raw: list[datetime] = []
+        for seq_id, t in raw_completions:
+            if seq_id == "S:PX_UP_15M":
+                px_up_raw.append(t)
             split = classify_split(t)
             if split is None:
+                continue
+            key = (split, seq_id)
+            prev_t = last_valid_seq.get(key)
+            if prev_t is not None and (t - prev_t) < dedupe_span:
                 continue
             entry_2m = t + ENTRY_DELAY_PRIMARY * MINUTE
             ret_4h = _forward_ret(row_by_ts, entry_2m, HORIZON_4H_MINS)
             if ret_4h is None:
                 continue
+            last_valid_seq[key] = t
             ret_4h_6m = _forward_ret(
                 row_by_ts, t + ENTRY_DELAY_SENS * MINUTE, HORIZON_4H_MINS
             )
@@ -990,16 +1050,22 @@ class SequenceStudyAccumulator:
                 )
             )
 
-        # 3) Post-entry 1m exhaustion tracking on deduped PX_UP_15M long entries
+        # 3) Post-entry 1m exhaustion tracking on valid 24h-deduped PX_UP_15M entries
         exh_times = _find_exhaustion_times(atoms)
-        px_up_entries = [t for sid, t in completions if sid == "S:PX_UP_15M"]
-        for t in px_up_entries:
+        last_exh_entry: dict[str, datetime] = {}
+        for t in px_up_raw:
             split = classify_split(t)
             if split is None:
+                continue
+            prev_e = last_exh_entry.get(split)
+            if prev_e is not None and (t - prev_e) < dedupe_span:
                 continue
             entry_2m = t + ENTRY_DELAY_PRIMARY * MINUTE
             end_72m = entry_2m + HORIZON_72H_MINS * MINUTE
             if interval_crosses_downtime(entry_2m, end_72m):
+                continue
+            # Censor train entries whose 72h path spills into holdout (>= HOLDOUT_START)
+            if split == "train" and end_72m > HOLDOUT_START:
                 continue
             c_a = _sim_fixed_trail(row_by_ts, entry_2m, trail_pct=FIXED_TRAIL_PCT)
             c_b = _sim_bracket(row_by_ts, entry_2m)
@@ -1007,9 +1073,35 @@ class SequenceStudyAccumulator:
             c_d2_res = _sim_safety_or_exit(row_by_ts, entry_2m, price_only=True)
             if c_a is None or c_b is None or c_c_res is None or c_d2_res is None:
                 continue
+
+            # Full +6m sensitivity: BOTH entry_6m = t+6m AND exit_delay_mins = 6
+            entry_6m = t + ENTRY_DELAY_SENS * MINUTE
+            end_72_6m = entry_6m + HORIZON_72H_MINS * MINUTE
+            ok_6m = not interval_crosses_downtime(entry_6m, end_72_6m) and not (
+                split == "train" and end_72_6m > HOLDOUT_START
+            )
+            c_a6 = (
+                _sim_fixed_trail(row_by_ts, entry_6m, trail_pct=FIXED_TRAIL_PCT)
+                if ok_6m
+                else None
+            )
+            c_b6 = _sim_bracket(row_by_ts, entry_6m) if ok_6m else None
+            c_c6 = _sim_safety_or_exit(row_by_ts, entry_6m) if ok_6m else None
+            c_d2_6 = (
+                _sim_safety_or_exit(
+                    row_by_ts,
+                    entry_6m,
+                    price_only=True,
+                    exit_delay_mins=ENTRY_DELAY_SENS,
+                )
+                if ok_6m
+                else None
+            )
+
             d_str = t.strftime("%Y-%m-%d")
             dv7 = dv7_by_day.get(d_str)
             liq_1m = bool(dv7 is not None and dv7 >= LIQ_1M_USD)
+            added_any = False
             for eid, _, _ in PRE_REGISTERED_EXHAUSTION:
                 e2 = _sim_safety_or_exit(
                     row_by_ts,
@@ -1019,11 +1111,15 @@ class SequenceStudyAccumulator:
                 )
                 if e2 is None:
                     continue
-                e6 = _sim_safety_or_exit(
-                    row_by_ts,
-                    entry_2m,
-                    exit_signal_times=exh_times[eid],
-                    exit_delay_mins=ENTRY_DELAY_SENS,
+                e6 = (
+                    _sim_safety_or_exit(
+                        row_by_ts,
+                        entry_6m,
+                        exit_signal_times=exh_times[eid],
+                        exit_delay_mins=ENTRY_DELAY_SENS,
+                    )
+                    if ok_6m
+                    else None
                 )
                 self._exh_trades[eid].append(
                     ExhaustionTrade(
@@ -1040,9 +1136,16 @@ class SequenceStudyAccumulator:
                         ctrl_b_bracket=c_b,
                         ctrl_c_safety=c_c_res[0],
                         ctrl_d2_price_only=c_d2_res[0],
+                        ctrl_a_trail15_6m=c_a6,
+                        ctrl_b_bracket_6m=c_b6,
+                        ctrl_c_safety_6m=None if c_c6 is None else c_c6[0],
+                        ctrl_d2_price_only_6m=None if c_d2_6 is None else c_d2_6[0],
                         liq_1m=liq_1m,
                     )
                 )
+                added_any = True
+            if added_any:
+                last_exh_entry[split] = t
 
     def _base_4h_for(self, day_utc: str, bucket: str) -> float:
         s_b, c_b = self._base_4h.get((day_utc, bucket), [0.0, 0.0])
@@ -1057,6 +1160,7 @@ class SequenceStudyAccumulator:
         *,
         direction: str,
         boot_seed: int,
+        adaptive_refine: bool = False,
     ) -> dict[str, Any]:
         sign = 1.0 if direction == "long" else -1.0
         n = len(events)
@@ -1069,6 +1173,7 @@ class SequenceStudyAccumulator:
                 "excess_4h_mean": None,
                 "excess_4h_6m_mean": None,
                 "p_boot": 1.0,
+                "boot_samples": 0,
                 "ci95": [None, None],
                 "dv7_1m_n": 0,
                 "dv7_1m_excess_mean": None,
@@ -1102,9 +1207,23 @@ class SequenceStudyAccumulator:
             if ev.ret_24h_raw is not None:
                 d24h.append(sign * ev.ret_24h_raw)
 
-        p_boot, ci95 = day_block_bootstrap_one_sided_p(
-            by_day, n_bootstrap=self.n_bootstrap, seed=boot_seed
+        boot_n = self.n_bootstrap
+        p_boot, ci95, le_zero = _day_block_bootstrap_stats(
+            by_day, n_bootstrap=boot_n, seed=boot_seed
         )
+        # P0 adaptive two-stage train bootstrap: refine near-zero-tail candidates
+        if (
+            adaptive_refine
+            and n >= TRAIN_MIN_N
+            and len(by_coin) >= TRAIN_MIN_COINS
+            and len(by_day) >= TRAIN_MIN_DAYS
+            and le_zero <= TRAIN_BOOT_REFINE_LE_ZERO
+            and self.train_refine_bootstrap > boot_n
+        ):
+            boot_n = self.train_refine_bootstrap
+            p_boot, ci95, _ = _day_block_bootstrap_stats(
+                by_day, n_bootstrap=boot_n, seed=boot_seed + 1
+            )
         return {
             "n": n,
             "coins": len(by_coin),
@@ -1113,6 +1232,7 @@ class SequenceStudyAccumulator:
             "excess_4h_mean": round(sum(excesses) / n, 6),
             "excess_4h_6m_mean": round(sum(ex_6m) / len(ex_6m), 6) if ex_6m else None,
             "p_boot": p_boot,
+            "boot_samples": boot_n,
             "ci95": ci95,
             "dv7_1m_n": len(dv7_ex),
             "dv7_1m_excess_mean": (
@@ -1126,6 +1246,12 @@ class SequenceStudyAccumulator:
 
     def _summarize_exhaustion(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
+        ctrl_specs = (
+            ("a_trail15", "ctrl_a_trail15", "ctrl_a_trail15_6m"),
+            ("b_bracket", "ctrl_b_bracket", "ctrl_b_bracket_6m"),
+            ("c_safety", "ctrl_c_safety", "ctrl_c_safety_6m"),
+            ("d2_price_only", "ctrl_d2_price_only", "ctrl_d2_price_only_6m"),
+        )
         for idx, (eid, pair, desc) in enumerate(PRE_REGISTERED_EXHAUSTION):
             trs = self._exh_trades.get(eid, [])
             slices: dict[str, Any] = {}
@@ -1139,40 +1265,54 @@ class SequenceStudyAccumulator:
                         "exh_net_2m_mean": None,
                         "exh_net_6m_mean": None,
                         "vs_controls": {},
+                        "vs_controls_6m": {},
                     }
                     continue
                 e6 = [x.exh_net_6m for x in sub if x.exh_net_6m is not None]
                 vs_ctrl: dict[str, Any] = {}
-                for c_idx, (ck, attr) in enumerate(
-                    (
-                        ("a_trail15", "ctrl_a_trail15"),
-                        ("b_bracket", "ctrl_b_bracket"),
-                        ("c_safety", "ctrl_c_safety"),
-                        ("d2_price_only", "ctrl_d2_price_only"),
-                    )
-                ):
+                vs_ctrl_6m: dict[str, Any] = {}
+                for c_idx, (ck, attr2, attr6) in enumerate(ctrl_specs):
                     by_d: dict[str, list[float]] = defaultdict(list)
                     diffs: list[float] = []
+                    by_d6: dict[str, list[float]] = defaultdict(list)
+                    diffs6: list[float] = []
                     for x in sub:
-                        df = x.exh_net_2m - getattr(x, attr)
+                        df = x.exh_net_2m - getattr(x, attr2)
                         by_d[x.day_utc].append(df)
                         diffs.append(df)
+                        c6_v = getattr(x, attr6)
+                        if x.exh_net_6m is not None and c6_v is not None:
+                            df6 = x.exh_net_6m - c6_v
+                            by_d6[x.day_utc].append(df6)
+                            diffs6.append(df6)
+                    bseed = self.seed + 90_000 + idx * 100 + s_idx * 20 + c_idx
                     ci95, _ = day_clustered_bootstrap_ci(
-                        by_d,
-                        n_bootstrap=self.n_bootstrap,
-                        seed=self.seed + 90_000 + idx * 100 + s_idx * 20 + c_idx,
+                        by_d, n_bootstrap=self.n_bootstrap, seed=bseed
                     )
                     vs_ctrl[ck] = {
                         "diff_mean": round(sum(diffs) / n, 6),
                         "ci95": ci95,
                         "beats_ci95": bool(ci95[0] is not None and ci95[0] > 0.0),
                     }
+                    if diffs6:
+                        ci95_6, _ = day_clustered_bootstrap_ci(
+                            by_d6, n_bootstrap=self.n_bootstrap, seed=bseed + 500
+                        )
+                        vs_ctrl_6m[ck] = {
+                            "n": len(diffs6),
+                            "diff_mean": round(sum(diffs6) / len(diffs6), 6),
+                            "ci95": ci95_6,
+                            "beats_ci95": bool(
+                                ci95_6[0] is not None and ci95_6[0] > 0.0
+                            ),
+                        }
                 slices[s_name] = {
                     "n": n,
                     "exh_exits": sum(1 for x in sub if x.exit_reason == "exh_exit"),
                     "exh_net_2m_mean": round(sum(x.exh_net_2m for x in sub) / n, 6),
                     "exh_net_6m_mean": round(sum(e6) / len(e6), 6) if e6 else None,
                     "vs_controls": vs_ctrl,
+                    "vs_controls_6m": vs_ctrl_6m,
                 }
             out[eid] = {"atoms": list(pair), "note_zh": desc, "slices": slices}
         return out
@@ -1192,6 +1332,7 @@ class SequenceStudyAccumulator:
                     tr_evs,
                     direction=direction,
                     boot_seed=self.seed + seq_counter * 10,
+                    adaptive_refine=True,
                 )
                 qualified = (
                     tr_stat["n"] >= TRAIN_MIN_N
@@ -1258,6 +1399,7 @@ class SequenceStudyAccumulator:
                 ho = r["holdout"]
                 checks = {
                     "holm_p<0.05": ph < HOLDOUT_HOLM_P_MAX,
+                    "ci95_lo>0": ho["ci95"][0] is not None and ho["ci95"][0] > 0.0,
                     "n>=15": ho["n"] >= HOLDOUT_MIN_N,
                     "days>=5": ho["days"] >= HOLDOUT_MIN_DAYS,
                     "dv7_1m>0": (
@@ -1314,6 +1456,7 @@ class SequenceStudyAccumulator:
                 "max_carry_to_holdout": MAX_CARRY_TO_HOLDOUT,
                 "holdout_holm_p_max": HOLDOUT_HOLM_P_MAX,
                 "bootstrap_samples": self.n_bootstrap,
+                "train_refine_bootstrap": self.train_refine_bootstrap,
                 "seed": self.seed,
             },
             "carried": [r for r in clean_rows if r["carried_to_holdout"]],
@@ -1462,6 +1605,7 @@ def render_report_md(summary: Mapping[str, Any]) -> str:
 
 def write_sequences_csv(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _tmp_path_for(path)
     fields = [
         "seq_id",
         "kind",
@@ -1487,7 +1631,7 @@ def write_sequences_csv(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
         "holdout_passed",
         "holdout_failed",
     ]
-    with path.open("w", newline="", encoding="utf-8") as fh:
+    with tmp.open("w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=fields)
         w.writeheader()
         for r in rows:
@@ -1552,6 +1696,7 @@ def write_sequences_csv(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
                     "holdout_failed": ";".join(r["holdout_failed"]),
                 }
             )
+    os.replace(tmp, path)
 
 
 # ---------------------------------------------------------------------------
@@ -1561,6 +1706,25 @@ def write_sequences_csv(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
 
 def _m1_day_cache_path(cache_dir: Path, symbol: str, day_str: str) -> Path:
     return cache_dir / "m1" / f"{symbol.replace('/', '_')}_{day_str}.csv.gz"
+
+
+def _sym_manifest_path(cache_dir: Path, symbol: str) -> Path:
+    return cache_dir / "manifests" / f"{symbol.replace('/', '_')}.json"
+
+
+def _load_merged_m1_manifest(cache_dir: Path) -> dict[str, list[str]]:
+    """Merge shared m1_manifest.json with per-symbol manifests (parallel-safe)."""
+    merged: dict[str, list[str]] = {}
+    shared = cache_dir / "m1_manifest.json"
+    if shared.exists():
+        merged.update(json.loads(shared.read_text(encoding="utf-8")))
+    per_dir = cache_dir / "manifests"
+    if per_dir.exists():
+        for fp in sorted(per_dir.glob("*.json")):
+            data = json.loads(fp.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and "symbol" in data and "days" in data:
+                merged[str(data["symbol"])] = list(data["days"])
+    return merged
 
 
 def _row_to_csv_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -1584,11 +1748,13 @@ def save_m1_full_day_cache(
 ) -> Path:
     path = _m1_day_cache_path(cache_dir, symbol, day_str)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(path, "wt", newline="", encoding="utf-8") as fh:
+    tmp = _tmp_path_for(path)
+    with gzip.open(tmp, "wt", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=list(MINUTE_COLUMNS))
         w.writeheader()
         for r in rows:
             w.writerow(_row_to_csv_dict(r))
+    os.replace(tmp, path)
     return path
 
 
@@ -1614,20 +1780,23 @@ async def iter_symbol_full_m1(
     out_dir: Path,
     *,
     offline: bool = False,
+    extract_only: bool = False,
     chunk_sleep: float = DEFAULT_SLEEP,
     symbols_filter: Sequence[str] | None = None,
 ) -> AsyncIterator[tuple[str, list[dict[str, Any]]]]:
     """Yield ONE coin's full MINUTE_COLUMNS 1m rows at a time (cache_55)."""
     cache_dir = out_dir / CACHE_DIR_NAME
     sym_manifest = cache_dir / "symbols.json"
-    m1_manifest = cache_dir / "m1_manifest.json"
     filter_set = set(symbols_filter) if symbols_filter else None
+    m1_map = _load_merged_m1_manifest(cache_dir)
 
-    if sym_manifest.exists() and m1_manifest.exists():
-        cached_syms: list[str] = json.loads(sym_manifest.read_text(encoding="utf-8"))
-        m1_map: dict[str, list[str]] = json.loads(
-            m1_manifest.read_text(encoding="utf-8")
-        )
+    cached_syms: list[str] = []
+    if sym_manifest.exists():
+        cached_syms = json.loads(sym_manifest.read_text(encoding="utf-8"))
+    elif m1_map:
+        cached_syms = sorted(m1_map)
+
+    if cached_syms and m1_map:
         target = sorted(s for s in cached_syms if not filter_set or s in filter_set)
         if target and all(
             s in m1_map
@@ -1635,6 +1804,9 @@ async def iter_symbol_full_m1(
             for s in target
         ):
             for s in target:
+                if extract_only:
+                    yield s, []
+                    continue
                 sym_rows: list[dict[str, Any]] = []
                 for d_str in m1_map[s]:
                     sym_rows.extend(load_m1_full_day_cache(cache_dir, s, d_str))
@@ -1644,16 +1816,10 @@ async def iter_symbol_full_m1(
             return
 
     if offline:
-        if not sym_manifest.exists():
+        if not cached_syms:
             raise FileNotFoundError(
                 f"Offline mode requested but cache_55 missing: {sym_manifest}"
             )
-        cached_syms = json.loads(sym_manifest.read_text(encoding="utf-8"))
-        m1_map = (
-            json.loads(m1_manifest.read_text(encoding="utf-8"))
-            if m1_manifest.exists()
-            else {}
-        )
         target = sorted(s for s in cached_syms if not filter_set or s in filter_set)
         for s in target:
             sym_rows = []
@@ -1700,13 +1866,7 @@ async def iter_symbol_full_m1(
 
         symbols.sort()
         if not symbols_filter:
-            sym_manifest.write_text(json.dumps(symbols, indent=2), encoding="utf-8")
-
-        m1_days_map: dict[str, list[str]] = (
-            json.loads(m1_manifest.read_text(encoding="utf-8"))
-            if m1_manifest.exists()
-            else {}
-        )
+            _atomic_write_text(sym_manifest, json.dumps(symbols, indent=2))
 
         for sym in symbols:
             lo, hi = bounds_by_sym[sym]
@@ -1715,7 +1875,8 @@ async def iter_symbol_full_m1(
             sym_rows = []
             for d, d_str in zip(days, day_strs, strict=True):
                 if _m1_day_cache_path(cache_dir, sym, d_str).exists():
-                    sym_rows.extend(load_m1_full_day_cache(cache_dir, sym, d_str))
+                    if not extract_only:
+                        sym_rows.extend(load_m1_full_day_cache(cache_dir, sym, d_str))
                 else:
                     d_start = datetime(d.year, d.month, d.day, tzinfo=UTC)
                     d_end = d_start + DAY
@@ -1724,14 +1885,25 @@ async def iter_symbol_full_m1(
                     )
                     day_dicts = [dict(r) for r in db_rows]
                     save_m1_full_day_cache(cache_dir, sym, d_str, day_dicts)
-                    sym_rows.extend(day_dicts)
+                    if not extract_only:
+                        sym_rows.extend(day_dicts)
                     if chunk_sleep > 0:
                         await asyncio.sleep(chunk_sleep)
-            sym_rows.sort(key=lambda r: _as_utc(r["time"]))
-            m1_days_map[sym] = day_strs
-            m1_manifest.write_text(json.dumps(m1_days_map, indent=2), encoding="utf-8")
+            # Atomic per-symbol manifest (parallel-container safe, zero shared race)
+            _atomic_write_text(
+                _sym_manifest_path(cache_dir, sym),
+                json.dumps({"symbol": sym, "days": day_strs}, indent=2),
+            )
+            if not extract_only:
+                sym_rows.sort(key=lambda r: _as_utc(r["time"]))
             yield sym, sym_rows
             del sym_rows
+
+        if not symbols_filter:
+            merged = _load_merged_m1_manifest(cache_dir)
+            _atomic_write_text(
+                cache_dir / "m1_manifest.json", json.dumps(merged, indent=2)
+            )
     finally:
         await conn.close()
 
@@ -1756,6 +1928,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Run strictly from cached csv.gz files in --out/cache_55 without DB",
     )
     parser.add_argument(
+        "--extract-only",
+        action="store_true",
+        help="Extract/populate cache_55 only (parallel-safe with --symbols)",
+    )
+    parser.add_argument(
         "--sleep",
         type=float,
         default=DEFAULT_SLEEP,
@@ -1770,7 +1947,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--bootstrap",
         type=int,
         default=DEFAULT_BOOTSTRAP,
-        help="Day-block bootstrap sample count (default 2000)",
+        help="Stage-1 day-block bootstrap sample count (default 2000)",
     )
     parser.add_argument(
         "--seed",
@@ -1789,6 +1966,18 @@ async def run_cli(args: argparse.Namespace) -> dict[str, Any]:
         if args.symbols
         else None
     )
+    if getattr(args, "extract_only", False):
+        extracted: list[str] = []
+        async for sym, _ in iter_symbol_full_m1(
+            out_dir,
+            offline=bool(args.offline),
+            extract_only=True,
+            chunk_sleep=float(args.sleep),
+            symbols_filter=sym_filter,
+        ):
+            extracted.append(sym)
+        return {"extract_only": True, "symbols_extracted": len(extracted)}
+
     acc = SequenceStudyAccumulator(
         n_bootstrap=int(args.bootstrap),
         seed=int(args.seed),
@@ -1804,10 +1993,11 @@ async def run_cli(args: argparse.Namespace) -> dict[str, Any]:
         del sym_rows
         gc.collect()
     summary, seq_rows = acc.finalize()
-    (out_dir / "summary.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+    _atomic_write_text(
+        out_dir / "summary.json",
+        json.dumps(summary, ensure_ascii=False, indent=2),
     )
-    (out_dir / "report.md").write_text(render_report_md(summary), encoding="utf-8")
+    _atomic_write_text(out_dir / "report.md", render_report_md(summary))
     write_sequences_csv(out_dir / "sequences.csv", seq_rows)
     return summary
 
