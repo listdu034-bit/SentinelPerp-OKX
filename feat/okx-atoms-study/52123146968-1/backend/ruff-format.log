@@ -1,0 +1,23 @@
+unformatted: File would be reformatted
+   --> backend/library/okx_atoms.py:904:20
+    |
+903 |         fr_now = _finite(raw.get("funding_rate"))
+    -         fr_valid = (
+    -             fr_stat == "VALID" and fr_now is not None and _src_ok(fr_time, end_t)
+    -         )
+904 +         fr_valid = fr_stat == "VALID" and fr_now is not None and _src_ok(fr_time, end_t)
+905 |         if fr_valid and fr_now is not None:
+    |
+
+unformatted: File would be reformatted
+   --> tests/test_okx_atoms.py:216:10
+    |
+215 |     tpos_at_drop = [
+    -         a
+    -         for a in atoms
+    -         if a.name == "TPOS_DIVERGE_60M" and a.t == rows[k_drop]["time"]
+216 +         a for a in atoms if a.name == "TPOS_DIVERGE_60M" and a.t == rows[k_drop]["time"]
+217 |     ]
+    |
+
+2 files would be reformatted, 336 files already formatted
