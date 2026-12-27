@@ -1,0 +1,9 @@
+BEGIN
+SET
+psql:/task-scripts/rollback_okxlib.sql:6: NOTICE:  drop cascades to 4 other objects
+DETAIL:  drop cascades to table okxlib.library_cycles
+drop cascades to table okxlib.library_cycle_reviews
+drop cascades to table okxlib.library_cycle_review_claims
+drop cascades to table okxlib.library_cycle_feedback
+DROP SCHEMA
+COMMIT
