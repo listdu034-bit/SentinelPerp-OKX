@@ -213,9 +213,7 @@ def test_all_21_atoms_fire_on_synthetic_minutes():
     for name in oa.PART_B_ONLY_ATOM_NAMES:
         assert by_name[name].part_c is False
     tpos_at_drop = [
-        a
-        for a in atoms
-        if a.name == "TPOS_DIVERGE_60M" and a.t == rows[k_drop]["time"]
+        a for a in atoms if a.name == "TPOS_DIVERGE_60M" and a.t == rows[k_drop]["time"]
     ]
     assert len(tpos_at_drop) == 1 and tpos_at_drop[0].direction == 1
     assert by_name["SHORT_LIQ_BURST_15M"].values["liq_lower_bound_strong"] == 0.0
