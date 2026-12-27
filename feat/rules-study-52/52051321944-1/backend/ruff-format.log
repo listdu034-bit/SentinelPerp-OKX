@@ -1,0 +1,86 @@
+unformatted: File would be reformatted
+    --> backend/research/okx_rules_52.py:698:12
+     |
+697  |         vol_x: float | None = None
+     -         if (
+     -             bar.trade_minutes >= MIN_HOUR_VALID_MINUTES
+     -             and bar.volume_usd is not None
+     -         ):
+698  +         if bar.trade_minutes >= MIN_HOUR_VALID_MINUTES and bar.volume_usd is not None:
+699  |             w_prior_7d = _window_bars(by_hour, h - HOUR, VOL_LOOKBACK_HOURS)
+--------------------------------------------------------------------------------
+720  |                 for b in w24
+     -                 if b is not None
+     -                 and b.trade_minutes > 0
+     -                 and b.volume_usd is not None
+721  +                 if b is not None and b.trade_minutes > 0 and b.volume_usd is not None
+722  |             ]
+--------------------------------------------------------------------------------
+783  |         funding_last = (
+     -             bar.funding_last
+     -             if bar.funding_minutes >= MIN_HOUR_VALID_MINUTES
+     -             else None
+784  +             bar.funding_last if bar.funding_minutes >= MIN_HOUR_VALID_MINUTES else None
+785  |         )
+--------------------------------------------------------------------------------
+1409 |     bars_seq: list[tuple[datetime, float, float, float | None]] = []
+     -     if (
+     -         entry_bar.post15_high is not None
+     -         and entry_bar.post15_low is not None
+     -     ):
+1410 +     if entry_bar.post15_high is not None and entry_bar.post15_low is not None:
+1411 |         bars_seq.append(
+--------------------------------------------------------------------------------
+1932 |     best_day = max(by_day, key=lambda d: (sum(by_day[d]), d))
+     -     drop_day_nets = [
+     -         net for d, vals in by_day.items() if d != best_day for net in vals
+     -     ]
+1933 +     drop_day_nets = [net for d, vals in by_day.items() if d != best_day for net in vals]
+1934 |     drop_best_day_mean = (
+--------------------------------------------------------------------------------
+2125 |             for r in rows
+     -             if r.get("first_at") is not None
+     -             and lo <= _as_utc(r["first_at"]) <= hi
+2126 +             if r.get("first_at") is not None and lo <= _as_utc(r["first_at"]) <= hi
+2127 |         ]
+--------------------------------------------------------------------------------
+2201 |         lines.append(
+     -             "- **通过全部门槛（仅限进入前瞻模拟盘跟踪，禁止直接实盘）**："
+     -             f"{passed_str}"
+2202 +             f"- **通过全部门槛（仅限进入前瞻模拟盘跟踪，禁止直接实盘）**：{passed_str}"
+2203 |         )
+--------------------------------------------------------------------------------
+2240 |         ov_s = (
+     -             f"**通过**（共检验 {n_rules} 条规则）"
+     -             if v["passed_overall"]
+     -             else "未通过"
+2241 +             f"**通过**（共检验 {n_rules} 条规则）" if v["passed_overall"] else "未通过"
+2242 |         )
+--------------------------------------------------------------------------------
+2490 |         t4_rows = (
+     -             json.loads(t4_path.read_text(encoding="utf-8"))
+     -             if t4_path.exists()
+     -             else []
+2491 +             json.loads(t4_path.read_text(encoding="utf-8")) if t4_path.exists() else []
+2492 |         )
+--------------------------------------------------------------------------------
+2577 |     payload = {
+     -         sym: [
+     -             {"signal": t.signal, "event_at": t.event_at.isoformat()} for t in trigs
+     -         ]
+2578 +         sym: [{"signal": t.signal, "event_at": t.event_at.isoformat()} for t in trigs]
+2579 |         for sym, trigs in events.items()
+     |
+
+unformatted: File would be reformatted
+   --> tests/test_okx_rules_52.py:554:33
+    |
+553 |     assert (
+    -         m_e2["10bp"]["mean_net"]
+    -         > m_e2["30bp"]["mean_net"]
+    -         > m_e2["50bp"]["mean_net"]
+554 +         m_e2["10bp"]["mean_net"] > m_e2["30bp"]["mean_net"] > m_e2["50bp"]["mean_net"]
+555 |     )
+    |
+
+2 files would be reformatted, 330 files already formatted
